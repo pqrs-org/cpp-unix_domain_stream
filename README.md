@@ -23,9 +23,9 @@ Unix domain stream socket server and client.
 cpp-unix_domain_stream depends on the following libraries.
 
 - [asio](https://github.com/chriskohlhoff/asio/)
-- [Nod](https://github.com/fr00b0/nod)
 - [pqrs::dispatcher](https://github.com/pqrs-org/cpp-dispatcher)
 - [pqrs::gsl](https://github.com/pqrs-org/cpp-gsl)
+- [pqrs::signal_slot](https://github.com/pqrs-org/cpp-signal_slot)
 
 ## Install
 

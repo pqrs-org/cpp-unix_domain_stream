@@ -49,6 +49,12 @@ struct common_options {
     // connection. This is useful for request/response protocols where a failed
     // request means the stream state is no longer trustworthy.
     bool invalidate_connection_on_request_error{true};
+
+    // Per client or server, limit the send, response and request payloads
+    // waiting for the I/O thread, independently of the per-peer write queue.
+    // A zero count rejects all submissions; a zero byte limit allows empty payloads.
+    size_t max_pending_send_count{4096};
+    size_t max_pending_send_bytes{64 * 1024 * 1024};
   };
 
   common_options() = default;

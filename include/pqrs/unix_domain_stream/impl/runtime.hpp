@@ -6,6 +6,7 @@
 
 #include <asio.hpp>
 #include <filesystem>
+#include <system_error>
 #include <thread>
 #include <unordered_map>
 
@@ -38,13 +39,13 @@ private:
     get_instance().socket_file_path_owners_[resolved_socket_file_path] = owner;
   }
 
-  static void remove_socket_file_path(const std::filesystem::path& socket_file_path) {
-    auto& owners = get_instance().socket_file_path_owners_;
-    owners.erase(make_socket_file_path_key(socket_file_path));
-
-    std::error_code error_code;
-    std::filesystem::remove(socket_file_path,
-                            error_code);
+  [[nodiscard]] static std::error_code remove_socket_file_path(const std::filesystem::path& socket_file_path,
+                                                               const std::filesystem::path& resolved_socket_file_path) {
+    auto error_code = remove_socket_file(socket_file_path);
+    if (!error_code) {
+      get_instance().socket_file_path_owners_.erase(resolved_socket_file_path);
+    }
+    return error_code;
   }
 
   static void remove_socket_file_path_if_owned(const std::filesystem::path& resolved_socket_file_path,
@@ -56,10 +57,26 @@ private:
         it->second == owner) {
       owners.erase(it);
 
-      std::error_code error_code;
-      std::filesystem::remove(resolved_socket_file_path,
-                              error_code);
+      remove_socket_file(resolved_socket_file_path);
     }
+  }
+
+  static std::error_code remove_socket_file(const std::filesystem::path& path) {
+    std::error_code error_code;
+    const auto status = std::filesystem::symlink_status(path, error_code);
+    if (error_code == std::errc::no_such_file_or_directory ||
+        status.type() == std::filesystem::file_type::not_found) {
+      return {};
+    }
+    if (error_code) {
+      return error_code;
+    }
+    if (!std::filesystem::is_socket(status)) {
+      return asio::error::address_in_use;
+    }
+
+    std::filesystem::remove(path, error_code);
+    return error_code;
   }
 
   [[nodiscard]] static std::filesystem::path make_socket_file_path_key(const std::filesystem::path& socket_file_path) {

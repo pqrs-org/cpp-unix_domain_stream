@@ -2,10 +2,12 @@
 #include <asio/local/connect_pair.hpp>
 #include <atomic>
 #include <boost/ut.hpp>
+#include <fstream>
 #include <functional>
 #include <future>
 #include <iostream>
 #include <pqrs/unix_domain_stream.hpp>
+#include <pqrs/unix_domain_stream/impl/operation_deadline.hpp>
 #include <pqrs/unix_domain_stream/impl/protocol.hpp>
 #include <stdexcept>
 #include <thread>
@@ -24,6 +26,14 @@ public:
   // Call on the I/O runtime thread.
   [[nodiscard]] static size_t socket_file_path_owner_count() {
     return runtime::get_instance().socket_file_path_owners_.size();
+  }
+};
+
+class peer_test_access final {
+public:
+  template <typename Handler, typename... Args>
+  static void emit(peer& p, Handler peer::handlers::* member, const Args&... args) {
+    p.notifications_.emit(member, args...);
   }
 };
 
@@ -270,6 +280,188 @@ int main() {
   using namespace boost::ut;
   using namespace boost::ut::literals;
 
+  "unix_domain_stream::connect_handles_owner_destruction_during_copy"_test = [] {
+    auto time_source = std::make_shared<pqrs::dispatcher::pseudo_time_source>();
+    auto dispatcher = std::make_shared<pqrs::dispatcher::dispatcher>(time_source);
+
+    const auto check_connect = [&](auto owner) {
+      using owner_ptr = decltype(owner);
+      using owner_type = typename owner_ptr::element_type;
+      struct release_on_copy final {
+        owner_ptr& owner;
+        bool& armed;
+
+        release_on_copy(owner_ptr& owner, bool& armed) : owner(owner), armed(armed) {}
+
+        release_on_copy(const release_on_copy& other) : owner(other.owner), armed(other.armed) {
+          if (armed) {
+            owner.reset();
+          }
+        }
+
+        void operator()() const {}
+      };
+
+      expect(!owner->connect({}).connected());
+      bool armed = false;
+      const typename owner_type::handlers callbacks{.closed = release_on_copy(owner, armed)};
+
+      auto subscription = owner->connect(callbacks);
+      expect(subscription.connected());
+      subscription.reset();
+
+      armed = true;
+      auto disconnected = owner->connect(callbacks);
+      expect(owner == nullptr);
+      expect(!disconnected.connected());
+    };
+
+    check_connect(std::make_unique<pqrs::unix_domain_stream::client>(dispatcher, server_socket_file_path));
+    check_connect(std::make_unique<pqrs::unix_domain_stream::server>(dispatcher, server_socket_file_path));
+    dispatcher->terminate();
+  };
+
+  "unix_domain_stream::server_destruction_in_bind_failed"_test = [] {
+    auto time_source = std::make_shared<pqrs::dispatcher::hardware_time_source>();
+    auto dispatcher = std::make_shared<pqrs::dispatcher::dispatcher>(time_source);
+    auto server = std::make_unique<pqrs::unix_domain_stream::server>(dispatcher, std::string(256, 'x'));
+
+    std::promise<void> destroyed;
+    auto subscription = server->connect({
+        .bind_failed = [&](const auto& error_code) {
+          expect(error_code == asio::error::name_too_long);
+          server.reset();
+          // Let both the shutdown work and its final lifetime barrier finish
+          // before the failed bind notification resumes.
+          invoke_on_io_context([] {});
+          invoke_on_io_context([] {});
+          destroyed.set_value();
+        },
+    });
+
+    server->async_start();
+    expect(destroyed.get_future().wait_for(std::chrono::seconds(3)) == std::future_status::ready);
+    expect(wait_dispatcher_barrier(dispatcher));
+    subscription.reset();
+    server.reset();
+    dispatcher->terminate();
+  };
+
+  "unix_domain_stream::destruction_after_dispatcher_termination"_test = [] {
+    auto time_source = std::make_shared<pqrs::dispatcher::hardware_time_source>();
+    auto dispatcher = std::make_shared<pqrs::dispatcher::dispatcher>(time_source);
+    prepare_socket_file_path(server_socket_file_path);
+    auto server = std::make_unique<pqrs::unix_domain_stream::server>(dispatcher, server_socket_file_path, make_options());
+    auto client = std::make_unique<pqrs::unix_domain_stream::client>(dispatcher, server_socket_file_path, make_options());
+
+    std::promise<void> connected;
+    auto server_subscription = server->connect({
+        .bound = [&] {
+          client->async_start();
+        },
+    });
+    auto client_subscription = client->connect({
+        .connected = [&](const auto&) {
+          connected.set_value();
+        },
+    });
+    server->async_start();
+    expect(connected.get_future().wait_for(std::chrono::seconds(3)) == std::future_status::ready);
+
+    dispatcher->terminate();
+    dispatcher.reset();
+    client.reset();
+    server.reset();
+
+    invoke_on_io_context([] {});
+    expect(!std::filesystem::exists(server_socket_file_path));
+    expect(!client_subscription.connected());
+    expect(!server_subscription.connected());
+  };
+
+  "unix_domain_stream::bind_preserves_regular_files"_test = [] {
+    auto time_source = std::make_shared<pqrs::dispatcher::hardware_time_source>();
+    auto dispatcher = std::make_shared<pqrs::dispatcher::dispatcher>(time_source);
+    prepare_socket_file_path(server_socket_file_path);
+    std::ofstream(server_socket_file_path) << "keep this file";
+
+    auto server = std::make_unique<pqrs::unix_domain_stream::server>(dispatcher, server_socket_file_path, make_options());
+    std::atomic_bool bind_failed = false;
+    auto subscription = server->connect({
+        .bind_failed = [&](const auto& error_code) {
+          expect(error_code == asio::error::address_in_use);
+          bind_failed.store(true);
+        },
+    });
+    server->async_start();
+    expect(wait_until([&] {
+      return bind_failed.load();
+    }));
+    server.reset();
+    invoke_on_io_context([] {});
+
+    expect(std::filesystem::is_regular_file(server_socket_file_path));
+    std::string content;
+    {
+      std::ifstream file(server_socket_file_path);
+      std::getline(file, content);
+    }
+    expect(content == "keep this file");
+    std::filesystem::remove(server_socket_file_path);
+    dispatcher->terminate();
+  };
+
+  "unix_domain_stream::grouped_subscription_lifetime"_test = [] {
+    auto time_source = std::make_shared<pqrs::dispatcher::hardware_time_source>();
+    auto dispatcher = std::make_shared<pqrs::dispatcher::dispatcher>(time_source);
+    prepare_socket_file_path(server_socket_file_path);
+    auto server = std::make_unique<pqrs::unix_domain_stream::server>(dispatcher, server_socket_file_path);
+    auto client = std::make_unique<pqrs::unix_domain_stream::client>(dispatcher, server_socket_file_path);
+
+    std::atomic_size_t canceled_calls = 0;
+    auto canceled_subscription = server->connect({
+        .bound = [&] {
+          ++canceled_calls;
+        },
+        .peer_connected = [&](auto, const auto&) {
+          ++canceled_calls;
+        },
+    });
+    canceled_subscription.reset();
+
+    std::promise<void> destroyed;
+    auto server_subscription = server->connect({
+        .bound = [&] {
+          client->async_start();
+        },
+    });
+    auto client_subscription = client->connect({
+        .connected = [&](const auto&) {
+          expect(dispatcher->dispatcher_thread());
+          client.reset();
+          destroyed.set_value();
+        },
+    });
+    auto subsequent_subscription = client->connect({
+        .connected = [&](const auto&) {
+          ++canceled_calls;
+        },
+    });
+
+    server->async_start();
+    expect(destroyed.get_future().wait_for(std::chrono::seconds(3)) == std::future_status::ready);
+    expect(wait_dispatcher_barrier(dispatcher));
+    expect(canceled_calls.load() == 0_u);
+    expect(!client_subscription.connected());
+    expect(!subsequent_subscription.connected());
+
+    client_subscription.reset();
+    subsequent_subscription.reset();
+    client.reset();
+    server.reset();
+    dispatcher->terminate();
+  };
+
   "constructor verifier copy exception"_test = [] {
     struct throwing_verifier {
       throwing_verifier() = default;
@@ -403,6 +595,111 @@ int main() {
     expect(server_options.common_parameters.invalidate_connection_on_request_error == false);
   };
 
+  "unix_domain_stream::empty_request_completion_is_rejected"_test = [] {
+    auto time_source = std::make_shared<pqrs::dispatcher::hardware_time_source>();
+    auto dispatcher = std::make_shared<pqrs::dispatcher::dispatcher>(time_source);
+    pqrs::unix_domain_stream::client client(dispatcher, server_socket_file_path);
+    pqrs::unix_domain_stream::server server(dispatcher, server_socket_file_path);
+
+    expect(throws<std::invalid_argument>([&] {
+      client.async_request({}, {});
+    }));
+    expect(throws<std::invalid_argument>([&] {
+      client.async_request({}, std::chrono::seconds(1), {});
+    }));
+    expect(throws<std::invalid_argument>([&] {
+      server.async_request(1, {}, {});
+    }));
+    expect(throws<std::invalid_argument>([&] {
+      server.async_request(1, {}, std::chrono::seconds(1), {});
+    }));
+  };
+
+  using received_payload = pqrs::not_null_shared_ptr_t<const std::vector<uint8_t>>;
+  static_assert(std::is_same_v<decltype(pqrs::unix_domain_stream::client::handlers::received),
+                               std::function<void(received_payload)>>);
+  static_assert(std::is_same_v<decltype(pqrs::unix_domain_stream::server::handlers::request_received),
+                               std::function<void(pqrs::unix_domain_stream::peer_id, pqrs::unix_domain_stream::request_id, received_payload)>>);
+
+  "unix_domain_stream::operation_deadline_ignores_queued_expiration"_test = [] {
+    for (bool rearm : {false, true}) {
+      asio::io_context io_ctx;
+      pqrs::unix_domain_stream::impl::operation_deadline deadline(io_ctx.get_executor());
+      asio::steady_timer earlier(io_ctx, -std::chrono::hours(1));
+      size_t stale_expirations = 0;
+      size_t current_expirations = 0;
+
+      // Both timers have expired when run() starts. Asio queues both
+      // completions, with the earlier one running first.
+      earlier.async_wait([&](const auto& error) {
+        expect(!error);
+        if (rearm) {
+          deadline.start(std::chrono::seconds(0), [&] {
+            ++current_expirations;
+          });
+        } else {
+          deadline.cancel();
+        }
+      });
+
+      deadline.start(-std::chrono::seconds(1), [&] {
+        ++stale_expirations;
+      });
+      io_ctx.run();
+      expect(stale_expirations == 0_u);
+      expect(current_expirations == static_cast<size_t>(rearm));
+    }
+  };
+
+  "unix_domain_stream::bounds_pending_send_submissions"_test = [] {
+    auto time_source = std::make_shared<pqrs::dispatcher::hardware_time_source>();
+    auto dispatcher = std::make_shared<pqrs::dispatcher::dispatcher>(time_source);
+    const pqrs::unix_domain_stream::common_options::parameters limits{
+        .max_pending_send_count = 2,
+        .max_pending_send_bytes = 4,
+    };
+    pqrs::unix_domain_stream::client client(dispatcher, server_socket_file_path,
+                                            pqrs::unix_domain_stream::client_options(limits));
+    pqrs::unix_domain_stream::server server(dispatcher, server_socket_file_path,
+                                            pqrs::unix_domain_stream::server_options(limits));
+
+    std::promise<void> io_blocked;
+    std::promise<void> release_io;
+    auto released = release_io.get_future();
+    asio::post(pqrs::unix_domain_stream::impl::runtime_test_access::get_io_context(), [&] {
+      io_blocked.set_value();
+      released.wait();
+    });
+    io_blocked.get_future().wait();
+
+    std::atomic_size_t completed = 0;
+    auto completion = [&](const auto& error, const auto&) {
+      expect(error == asio::error::not_connected);
+      ++completed;
+    };
+    auto rejected = [](const auto&, const auto&) {
+      expect(false) << "a rejected request must not invoke its completion";
+    };
+
+    expect(client.async_send({1, 2, 3, 4}));
+    expect(!client.async_request({5}, rejected)); // Byte limit.
+    expect(client.async_request({}, completion));
+    expect(!client.async_respond(1, {})); // Count limit, even for an empty payload.
+
+    expect(server.async_respond(1, 1, {1, 2, 3, 4}));
+    expect(!server.async_send(1, {5}));
+    expect(server.async_request(1, {}, completion));
+    expect(!server.async_request(1, {}, rejected));
+
+    release_io.set_value();
+    invoke_on_io_context([] {});
+    expect(wait_dispatcher_barrier(dispatcher));
+    expect(completed.load() == 2_u);
+    expect(client.async_respond(1, {1, 2, 3, 4}));
+    expect(server.async_send(1, {1, 2, 3, 4}));
+    invoke_on_io_context([] {});
+  };
+
   "unix_domain_stream::destruction_does_not_wait_for_io_context"_test = [] {
     std::cout << "TEST_CASE(unix_domain_stream::destruction_does_not_wait_for_io_context)" << std::endl;
 
@@ -496,8 +793,10 @@ int main() {
           {}, {.socket_path_health_check_interval = std::chrono::hours(1)});
       auto old_server = std::make_unique<pqrs::unix_domain_stream::server>(dispatcher, link / "server.sock", options);
       std::promise<void> old_bound;
-      old_server->bound.connect([&] {
-        old_bound.set_value();
+      auto old_server_subscription = old_server->connect({
+          .bound = [&] {
+            old_bound.set_value();
+          },
       });
       old_server->async_start();
       expect(old_bound.get_future().wait_for(std::chrono::seconds(3)) == std::future_status::ready);
@@ -511,8 +810,10 @@ int main() {
       if (retarget) {
         std::filesystem::create_directory_symlink(std::filesystem::absolute(new_path.parent_path()), link);
         new_server = std::make_unique<pqrs::unix_domain_stream::server>(dispatcher, link / "server.sock", options);
-        new_server->bound.connect([&] {
-          new_bound.set_value();
+        auto new_server_subscription = new_server->connect({
+            .bound = [&] {
+              new_bound.set_value();
+            },
         });
         new_server->async_start();
         expect(new_bound.get_future().wait_for(std::chrono::seconds(3)) == std::future_status::ready);
@@ -551,8 +852,10 @@ int main() {
     auto old_server = std::make_unique<pqrs::unix_domain_stream::server>(dispatcher,
                                                                          server_socket_file_path,
                                                                          make_options());
-    old_server->bound.connect([&old_server_bound] {
-      old_server_bound = true;
+    auto old_server_subscription = old_server->connect({
+        .bound = [&old_server_bound] {
+          old_server_bound = true;
+        },
     });
     old_server->async_start();
     expect(wait_until([&old_server_bound] {
@@ -582,8 +885,10 @@ int main() {
     auto new_server = std::make_unique<pqrs::unix_domain_stream::server>(dispatcher,
                                                                          equivalent_server_socket_file_path,
                                                                          make_options());
-    new_server->bound.connect([&new_server_bound] {
-      new_server_bound = true;
+    auto new_server_subscription = new_server->connect({
+        .bound = [&new_server_bound] {
+          new_server_bound = true;
+        },
     });
     new_server->async_start();
 
@@ -611,8 +916,10 @@ int main() {
     auto client = std::make_unique<pqrs::unix_domain_stream::client>(dispatcher,
                                                                      equivalent_server_socket_file_path,
                                                                      make_options());
-    client->connected.connect([&client_connected](auto&&) {
-      client_connected = true;
+    auto client_subscription = client->connect({
+        .connected = [&client_connected](auto&&) {
+          client_connected = true;
+        },
     });
     client->async_start();
     expect(wait_until([&client_connected] {
@@ -688,11 +995,13 @@ int main() {
         auto server = std::make_unique<pqrs::unix_domain_stream::server>(dispatcher, path, make_options());
         std::atomic_size_t bound = 0;
         std::atomic_size_t failed = 0;
-        server->bound.connect([&] {
-          ++bound;
-        });
-        server->bind_failed.connect([&](const auto&) {
-          ++failed;
+        auto server_subscription = server->connect({
+            .bound = [&] {
+              ++bound;
+            },
+            .bind_failed = [&](const auto&) {
+              ++failed;
+            },
         });
 
         // Let start run, but hold the I/O thread until stop is queued ahead
@@ -757,8 +1066,10 @@ int main() {
       prepare_socket_file_path(server_socket_file_path);
       auto server = std::make_unique<pqrs::unix_domain_stream::server>(dispatcher, server_socket_file_path, make_options());
       std::atomic_bool bound = false;
-      server->bound.connect([&] {
-        bound = true;
+      auto server_subscription = server->connect({
+          .bound = [&] {
+            bound = true;
+          },
       });
       server->async_start();
       expect(wait_until([&] {
@@ -768,25 +1079,29 @@ int main() {
           dispatcher, server_socket_file_path, make_options().client,
           pqrs::unix_domain_stream::default_client_verify_peer);
       std::atomic_size_t connected = 0;
-      client->connected.connect([&](const auto&) {
-        ++connected;
+      auto client_subscription = client->connect({
+          .connected = [&](const auto&) {
+            ++connected;
+          },
       });
       client->async_start();
       expect(wait_until([&] {
         return connected.load() == 1;
       }));
       std::atomic_size_t stale = 0;
-      client->received.connect([&](auto) {
-        ++stale;
-      });
-      client->request_received.connect([&](auto, auto) {
-        ++stale;
-      });
-      client->error_occurred.connect([&](const auto&) {
-        ++stale;
-      });
-      client->closed.connect([&] {
-        ++stale;
+      auto client_received_subscription = client->connect({
+          .closed = [&] {
+            ++stale;
+          },
+          .error_occurred = [&](const auto&) {
+            ++stale;
+          },
+          .received = [&](auto) {
+            ++stale;
+          },
+          .request_received = [&](auto, auto) {
+            ++stale;
+          },
       });
       std::promise<asio::error_code> completed;
       client->async_request({1}, std::chrono::hours(1), [&](const auto& error_code, auto) {
@@ -808,10 +1123,12 @@ int main() {
       std::promise<void> dispatcher_blocked, release_dispatcher;
       auto dispatcher_release = release_dispatcher.get_future().share();
       blocker.enqueue_to_dispatcher([&] {
-        pqrs::not_null_shared_ptr_t<std::vector<uint8_t>> buffer(std::make_shared<std::vector<uint8_t>>());
-        peer->received(buffer);
-        peer->request_received(1, buffer);
-        peer->error_occurred(asio::error::connection_reset);
+        using pqrs::unix_domain_stream::impl::peer_test_access;
+        using peer_handlers = pqrs::unix_domain_stream::impl::peer::handlers;
+        pqrs::not_null_shared_ptr_t<const std::vector<uint8_t>> buffer(std::make_shared<const std::vector<uint8_t>>());
+        peer_test_access::emit(*peer, &peer_handlers::received, buffer);
+        peer_test_access::emit(*peer, &peer_handlers::request_received, 1, buffer);
+        peer_test_access::emit(*peer, &peer_handlers::error_occurred, asio::error::connection_reset);
         if (invalidate) {
           client->async_invalidate_connection();
         } else {
@@ -861,21 +1178,29 @@ int main() {
     std::atomic_size_t successes = 0;
     auto server = std::make_unique<pqrs::unix_domain_stream::server>(dispatcher, path, make_options());
     auto client = std::make_unique<pqrs::unix_domain_stream::client>(dispatcher, path, make_options());
-    server->bind_failed.connect([&](const auto& error_code) {
-      expect(dispatcher->dispatcher_thread());
-      expect(error_code == asio::error::name_too_long);
-      ++bind_failures;
+    auto server_bind_failed_subscription = server->connect({
+        .bind_failed = [&](const auto& error_code) {
+          expect(dispatcher->dispatcher_thread());
+          expect(error_code == asio::error::name_too_long);
+          ++bind_failures;
+        },
     });
-    client->connect_failed.connect([&](const auto& error_code) {
-      expect(dispatcher->dispatcher_thread());
-      expect(error_code == asio::error::name_too_long);
-      ++connect_failures;
+    auto client_connect_failed_subscription = client->connect({
+        .connect_failed = [&](const auto& error_code) {
+          expect(dispatcher->dispatcher_thread());
+          expect(error_code == asio::error::name_too_long);
+          ++connect_failures;
+        },
     });
-    server->bound.connect([&] {
-      ++successes;
+    auto server_subscription = server->connect({
+        .bound = [&] {
+          ++successes;
+        },
     });
-    client->connected.connect([&](const auto&) {
-      ++successes;
+    auto client_subscription = client->connect({
+        .connected = [&](const auto&) {
+          ++successes;
+        },
     });
     server->async_start();
     client->async_start();
@@ -900,8 +1225,10 @@ int main() {
       prepare_socket_file_path(server_socket_file_path);
       auto server = std::make_unique<pqrs::unix_domain_stream::server>(dispatcher, server_socket_file_path, make_options());
       std::atomic_bool bound = false;
-      server->bound.connect([&] {
-        bound = true;
+      auto server_subscription = server->connect({
+          .bound = [&] {
+            bound = true;
+          },
       });
       server->async_start();
       expect(wait_until([&] {
@@ -935,9 +1262,11 @@ int main() {
             return true;
           });
       std::atomic_size_t connected_count = 0;
-      client->connected.connect([&](const auto&) {
-        expect(dispatcher->dispatcher_thread());
-        ++connected_count;
+      auto client_subscription = client->connect({
+          .connected = [&](const auto&) {
+            expect(dispatcher->dispatcher_thread());
+            ++connected_count;
+          },
       });
       client->async_start();
       dispatcher_blocked.get_future().wait();
@@ -997,18 +1326,20 @@ int main() {
     test_server server(dispatcher,
                        server_socket_file_path,
                        options);
-    server->bound.connect([&] {
-      server_bound = true;
-    });
-    server->bind_failed.connect([&](auto&& error_code) {
-      std::cout << "bind_failed: " << error_code.message() << std::endl;
-    });
-    server->peer_connected.connect([&](auto peer_id, auto&&) {
-      connected_peer_id = peer_id;
-    });
-    server->received.connect([&](auto peer_id, auto&& buffer) {
-      server_received_count += buffer->size();
-      server->async_send(peer_id, *buffer);
+    auto server_subscription = server->connect({
+        .bound = [&] {
+          server_bound = true;
+        },
+        .bind_failed = [&](auto&& error_code) {
+          std::cout << "bind_failed: " << error_code.message() << std::endl;
+        },
+        .peer_connected = [&](auto peer_id, auto&&) {
+          connected_peer_id = peer_id;
+        },
+        .received = [&](auto peer_id, auto&& buffer) {
+          server_received_count += buffer->size();
+          server->async_send(peer_id, *buffer);
+        },
     });
     server->async_start();
     expect(wait_until([&] {
@@ -1018,11 +1349,13 @@ int main() {
     test_client client(dispatcher,
                        server_socket_file_path,
                        options);
-    client->connected.connect([&](auto&&) {
-      client_connected = true;
-    });
-    client->received.connect([&](auto&& buffer) {
-      client_received_count += buffer->size();
+    auto client_subscription = client->connect({
+        .connected = [&](auto&&) {
+          client_connected = true;
+        },
+        .received = [&](auto&& buffer) {
+          client_received_count += buffer->size();
+        },
     });
     client->async_start();
     expect(wait_until([&] {
@@ -1068,17 +1401,19 @@ int main() {
     test_server server(dispatcher,
                        server_socket_file_path,
                        options);
-    server->bound.connect([&] {
-      server_bound = true;
-    });
-    server->peer_connected.connect([&](auto, auto&&) {
-      peer_connected = true;
-    });
-    server->peer_closed.connect([&](auto) {
-      peer_closed = true;
-    });
-    server->peer_error_occurred.connect([&](auto, auto&&) {
-      peer_error_occurred = true;
+    auto server_subscription = server->connect({
+        .bound = [&] {
+          server_bound = true;
+        },
+        .peer_connected = [&](auto, auto&&) {
+          peer_connected = true;
+        },
+        .peer_closed = [&](auto) {
+          peer_closed = true;
+        },
+        .peer_error_occurred = [&](auto, auto&&) {
+          peer_error_occurred = true;
+        },
     });
     server->async_start();
     expect(wait_until([&] {
@@ -1088,8 +1423,10 @@ int main() {
     test_client client(dispatcher,
                        server_socket_file_path,
                        options);
-    client->connected.connect([&](auto&&) {
-      client_connected = true;
+    auto client_subscription = client->connect({
+        .connected = [&](auto&&) {
+          client_connected = true;
+        },
     });
     client->async_start();
     expect(wait_until([&] {
@@ -1166,21 +1503,24 @@ int main() {
             server_received_count_(server_received_count),
             send_count_per_peer_(send_count_per_peer),
             outbound_payload_(std::move(outbound_payload)) {
-        server_->bound.connect([this] {
-          server_bound_ = true;
-        });
-        server_->peer_connected.connect([this](auto, auto&&) {
-          ++peer_connected_count_;
-        });
-        server_->received.connect([this](auto peer_id, auto&& buffer) {
-          for (size_t i = 0; i < send_count_per_peer_; ++i) {
-            server_ptr_->async_send(peer_id, *outbound_payload_);
-          }
-          server_received_count_ += buffer->size();
+        server_subscription_ = server_->connect({
+            .bound = [this] {
+              server_bound_ = true;
+            },
+            .peer_connected = [this](auto, auto&&) {
+              ++peer_connected_count_;
+            },
+            .received = [this](auto peer_id, auto&& buffer) {
+              for (size_t i = 0; i < send_count_per_peer_; ++i) {
+                server_ptr_->async_send(peer_id, *outbound_payload_);
+              }
+              server_received_count_ += buffer->size();
+            },
         });
       }
 
       ~active_write_server() {
+        server_subscription_.reset();
         server_.reset();
       }
 
@@ -1196,6 +1536,7 @@ int main() {
       std::atomic_size_t& server_received_count_;
       size_t send_count_per_peer_;
       pqrs::not_null_shared_ptr_t<std::vector<uint8_t>> outbound_payload_;
+      pqrs::signal_slot::scoped_connection server_subscription_;
     };
 
     auto server = std::make_unique<active_write_server>(dispatcher,
@@ -1311,15 +1652,17 @@ int main() {
     test_server server(dispatcher,
                        server_socket_file_path,
                        options);
-    server->bound.connect([&] {
-      server_bound = true;
-    });
-    server->peer_connected.connect([&](auto peer_id, auto&&) {
-      connected_peer_id = peer_id;
-    });
-    server->received.connect([&](auto peer_id, auto&& buffer) {
-      server_received_count += buffer->size();
-      server->async_send(peer_id, *buffer);
+    auto server_subscription = server->connect({
+        .bound = [&] {
+          server_bound = true;
+        },
+        .peer_connected = [&](auto peer_id, auto&&) {
+          connected_peer_id = peer_id;
+        },
+        .received = [&](auto peer_id, auto&& buffer) {
+          server_received_count += buffer->size();
+          server->async_send(peer_id, *buffer);
+        },
     });
     server->async_start();
     expect(wait_until([&] {
@@ -1329,11 +1672,13 @@ int main() {
     test_client client(dispatcher,
                        server_socket_file_path,
                        options);
-    client->connected.connect([&](auto&&) {
-      client_connected = true;
-    });
-    client->received.connect([&](auto&& buffer) {
-      client_received_count += buffer->size();
+    auto client_subscription = client->connect({
+        .connected = [&](auto&&) {
+          client_connected = true;
+        },
+        .received = [&](auto&& buffer) {
+          client_received_count += buffer->size();
+        },
     });
     client->async_start();
     expect(wait_until([&] {
@@ -1393,11 +1738,13 @@ int main() {
     test_client stale_client(dispatcher,
                              server_socket_file_path,
                              options);
-    stale_client->connected.connect([&](auto&&) {
-      stale_client_connected = true;
-    });
-    stale_client->connect_failed.connect([&](auto&&) {
-      stale_client_connect_failed = true;
+    auto stale_client_subscription = stale_client->connect({
+        .connected = [&](auto&&) {
+          stale_client_connected = true;
+        },
+        .connect_failed = [&](auto&&) {
+          stale_client_connect_failed = true;
+        },
     });
     stale_client->async_start();
     expect(wait_until([&] {
@@ -1412,8 +1759,10 @@ int main() {
     test_server server(dispatcher,
                        server_socket_file_path,
                        options);
-    server->bound.connect([&] {
-      server_bound = true;
+    auto server_subscription = server->connect({
+        .bound = [&] {
+          server_bound = true;
+        },
     });
     server->async_start();
     expect(wait_until([&] {
@@ -1424,8 +1773,10 @@ int main() {
     test_client client(dispatcher,
                        server_socket_file_path,
                        options);
-    client->connected.connect([&](auto&&) {
-      client_connected = true;
+    auto client_subscription = client->connect({
+        .connected = [&](auto&&) {
+          client_connected = true;
+        },
     });
     client->async_start();
     expect(wait_until([&] {
@@ -1463,9 +1814,11 @@ int main() {
     test_server server(dispatcher,
                        missing_parent_socket_file_path,
                        options);
-    server->bind_failed.connect([&](auto&& error_code) {
-      expect(static_cast<bool>(error_code));
-      ++bind_failed_count;
+    auto server_bind_failed_subscription = server->connect({
+        .bind_failed = [&](auto&& error_code) {
+          expect(static_cast<bool>(error_code));
+          ++bind_failed_count;
+        },
     });
     server->async_start();
 
@@ -1510,9 +1863,11 @@ int main() {
     test_server server(dispatcher,
                        missing_parent_socket_file_path,
                        options);
-    server->bind_failed.connect([&](auto&& error_code) {
-      expect(static_cast<bool>(error_code));
-      ++bind_failed_count;
+    auto server_bind_failed_subscription = server->connect({
+        .bind_failed = [&](auto&& error_code) {
+          expect(static_cast<bool>(error_code));
+          ++bind_failed_count;
+        },
     });
     server->async_start();
 
@@ -1562,11 +1917,13 @@ int main() {
           }
           return true;
         });
-    server->bound.connect([&] {
-      server_bound = true;
-    });
-    server->peer_connected.connect([&](auto, auto&&) {
-      peer_connected_thread_id_promise.set_value(std::this_thread::get_id());
+    auto server_subscription = server->connect({
+        .bound = [&] {
+          server_bound = true;
+        },
+        .peer_connected = [&](auto, auto&&) {
+          peer_connected_thread_id_promise.set_value(std::this_thread::get_id());
+        },
     });
     server->async_start();
     expect(wait_until([&] {
@@ -1576,8 +1933,10 @@ int main() {
     test_client client(dispatcher,
                        server_socket_file_path,
                        options);
-    client->connected.connect([&](auto&&) {
-      client_connected = true;
+    auto client_subscription = client->connect({
+        .connected = [&](auto&&) {
+          client_connected = true;
+        },
     });
     client->async_start();
     expect(wait_until([&] {
@@ -1636,17 +1995,19 @@ int main() {
           auto count = ++verify_peer_count;
           return count % 2 == 0;
         });
-    server->bound.connect([&] {
-      server_bound = true;
-    });
-    server->peer_connected.connect([&](auto, auto&&) {
-      ++peer_connected_count;
-    });
-    server->received.connect([&](auto, auto&& buffer) {
-      server_received_count += buffer->size();
-    });
-    server->request_received.connect([&](auto, auto, auto&&) {
-      ++server_request_received_count;
+    auto server_subscription = server->connect({
+        .bound = [&] {
+          server_bound = true;
+        },
+        .peer_connected = [&](auto, auto&&) {
+          ++peer_connected_count;
+        },
+        .received = [&](auto, auto&& buffer) {
+          server_received_count += buffer->size();
+        },
+        .request_received = [&](auto, auto, auto&&) {
+          ++server_request_received_count;
+        },
     });
     server->async_start();
     expect(wait_until([&] {
@@ -1723,8 +2084,10 @@ int main() {
     test_server server(dispatcher,
                        server_socket_file_path,
                        options);
-    server->bound.connect([&] {
-      server_bound = true;
+    auto server_subscription = server->connect({
+        .bound = [&] {
+          server_bound = true;
+        },
     });
     server->async_start();
     expect(wait_until([&] {
@@ -1738,11 +2101,13 @@ int main() {
         [](auto&&) {
           return false;
         });
-    client->connected.connect([&](auto&&) {
-      client_connected = true;
-    });
-    client->peer_verification_failed.connect([&](auto&&) {
-      ++peer_verification_failed_count;
+    auto client_subscription = client->connect({
+        .connected = [&](auto&&) {
+          client_connected = true;
+        },
+        .peer_verification_failed = [&](auto&&) {
+          ++peer_verification_failed_count;
+        },
     });
     client->async_start();
 
@@ -1887,23 +2252,27 @@ int main() {
     test_server server(dispatcher,
                        server_socket_file_path,
                        options);
-    server->bound.connect([&] {
-      server_bound = true;
+    auto server_subscription = server->connect({
+        .bound = [&] {
+          server_bound = true;
+        },
     });
 
     pqrs::unix_domain_stream::peer_id first_peer_id = 0;
     pqrs::unix_domain_stream::request_id first_request_id = 0;
     // Delay the response to request 1 until request 2 arrives, to confirm
     // responses are matched by request_id rather than completion order.
-    server->request_received.connect([&](auto peer_id, auto request_id, auto&& buffer) {
-      if (buffer->at(0) == 1) {
-        first_peer_id = peer_id;
-        first_request_id = request_id;
-        return;
-      }
+    auto server_request_received_subscription = server->connect({
+        .request_received = [&](auto peer_id, auto request_id, auto&& buffer) {
+          if (buffer->at(0) == 1) {
+            first_peer_id = peer_id;
+            first_request_id = request_id;
+            return;
+          }
 
-      server->async_respond(peer_id, request_id, std::vector<uint8_t>{20});
-      server->async_respond(first_peer_id, first_request_id, std::vector<uint8_t>{10});
+          server->async_respond(peer_id, request_id, std::vector<uint8_t>{20});
+          server->async_respond(first_peer_id, first_request_id, std::vector<uint8_t>{10});
+        },
     });
     server->async_start();
     expect(wait_until([&] {
@@ -1913,8 +2282,10 @@ int main() {
     test_client client(dispatcher,
                        server_socket_file_path,
                        options);
-    client->connected.connect([&](auto&&) {
-      client_connected = true;
+    auto client_subscription = client->connect({
+        .connected = [&](auto&&) {
+          client_connected = true;
+        },
     });
     client->async_start();
     expect(wait_until([&] {
@@ -1974,11 +2345,13 @@ int main() {
     test_server server(dispatcher,
                        server_socket_file_path,
                        options);
-    server->bound.connect([&] {
-      server_bound = true;
-    });
-    server->request_received.connect([&](auto, auto, auto&&) {
-      ++server_request_received_count;
+    auto server_subscription = server->connect({
+        .bound = [&] {
+          server_bound = true;
+        },
+        .request_received = [&](auto, auto, auto&&) {
+          ++server_request_received_count;
+        },
     });
     server->async_start();
     expect(wait_until([&] {
@@ -1988,11 +2361,13 @@ int main() {
     test_client client(dispatcher,
                        server_socket_file_path,
                        options);
-    client->connected.connect([&](auto&&) {
-      ++client_connected_count;
-    });
-    client->closed.connect([&] {
-      ++client_closed_count;
+    auto client_subscription = client->connect({
+        .connected = [&](auto&&) {
+          ++client_connected_count;
+        },
+        .closed = [&] {
+          ++client_closed_count;
+        },
     });
     client->async_start();
     expect(wait_until([&] {
@@ -2065,14 +2440,16 @@ int main() {
     test_server server(dispatcher,
                        server_socket_file_path,
                        options);
-    server->bound.connect([&] {
-      server_bound = true;
-    });
-    server->request_received.connect([&](auto, auto, auto&&) {
-      ++server_request_received_count;
-    });
-    server->received.connect([&](auto peer_id, auto&& buffer) {
-      server->async_send(peer_id, *buffer);
+    auto server_subscription = server->connect({
+        .bound = [&] {
+          server_bound = true;
+        },
+        .received = [&](auto peer_id, auto&& buffer) {
+          server->async_send(peer_id, *buffer);
+        },
+        .request_received = [&](auto, auto, auto&&) {
+          ++server_request_received_count;
+        },
     });
     server->async_start();
     expect(wait_until([&] {
@@ -2082,14 +2459,16 @@ int main() {
     test_client client(dispatcher,
                        server_socket_file_path,
                        options);
-    client->connected.connect([&](auto&&) {
-      ++client_connected_count;
-    });
-    client->closed.connect([&] {
-      ++client_closed_count;
-    });
-    client->received.connect([&](auto&& buffer) {
-      client_received_count += buffer->size();
+    auto client_subscription = client->connect({
+        .connected = [&](auto&&) {
+          ++client_connected_count;
+        },
+        .closed = [&] {
+          ++client_closed_count;
+        },
+        .received = [&](auto&& buffer) {
+          client_received_count += buffer->size();
+        },
     });
     client->async_start();
     expect(wait_until([&] {
@@ -2184,11 +2563,13 @@ int main() {
     test_server server(dispatcher,
                        server_socket_file_path,
                        options);
-    server->bound.connect([&] {
-      server_bound = true;
-    });
-    server->peer_connected.connect([&](auto peer_id, auto&&) {
-      connected_peer_id = peer_id;
+    auto server_subscription = server->connect({
+        .bound = [&] {
+          server_bound = true;
+        },
+        .peer_connected = [&](auto peer_id, auto&&) {
+          connected_peer_id = peer_id;
+        },
     });
     server->async_start();
     expect(wait_until([&] {
@@ -2201,19 +2582,23 @@ int main() {
     test_client client(dispatcher,
                        server_socket_file_path,
                        options);
-    client->connected.connect([&](auto&&) {
-      client_connected = true;
+    auto client_subscription = client->connect({
+        .connected = [&](auto&&) {
+          client_connected = true;
+        },
     });
     // Delay the response to request 1 until request 2 arrives, to confirm
     // server-side responses are matched by request_id rather than completion order.
-    client->request_received.connect([&](auto request_id, auto&& buffer) {
-      if (buffer->at(0) == 1) {
-        first_request_id = request_id;
-        return;
-      }
+    auto client_request_received_subscription = client->connect({
+        .request_received = [&](auto request_id, auto&& buffer) {
+          if (buffer->at(0) == 1) {
+            first_request_id = request_id;
+            return;
+          }
 
-      client->async_respond(request_id, std::vector<uint8_t>{20});
-      client->async_respond(first_request_id, std::vector<uint8_t>{10});
+          client->async_respond(request_id, std::vector<uint8_t>{20});
+          client->async_respond(first_request_id, std::vector<uint8_t>{10});
+        },
     });
     client->async_start();
     expect(wait_until([&] {
@@ -2280,15 +2665,17 @@ int main() {
     test_server server(dispatcher,
                        server_socket_file_path,
                        options);
-    server->bound.connect([&] {
-      server_bound = true;
-    });
-    server->peer_connected.connect([&](auto peer_id, auto&&) {
-      if (target_peer_id == 0) {
-        target_peer_id = peer_id;
-      } else {
-        other_peer_id = peer_id;
-      }
+    auto server_subscription = server->connect({
+        .bound = [&] {
+          server_bound = true;
+        },
+        .peer_connected = [&](auto peer_id, auto&&) {
+          if (target_peer_id == 0) {
+            target_peer_id = peer_id;
+          } else {
+            other_peer_id = peer_id;
+          }
+        },
     });
     server->async_start();
     expect(wait_until([&] {
@@ -2302,12 +2689,14 @@ int main() {
     test_client target_client(dispatcher,
                               server_socket_file_path,
                               options);
-    target_client->connected.connect([&](auto&&) {
-      target_client_connected = true;
-    });
-    target_client->request_received.connect([&](auto request_id, auto&&) {
-      target_request_id = request_id;
-      ++target_request_received_count;
+    auto target_client_subscription = target_client->connect({
+        .connected = [&](auto&&) {
+          target_client_connected = true;
+        },
+        .request_received = [&](auto request_id, auto&&) {
+          target_request_id = request_id;
+          ++target_request_received_count;
+        },
     });
     target_client->async_start();
     expect(wait_until([&] {
@@ -2321,8 +2710,10 @@ int main() {
     test_client other_client(dispatcher,
                              server_socket_file_path,
                              options);
-    other_client->connected.connect([&](auto&&) {
-      other_client_connected = true;
+    auto other_client_subscription = other_client->connect({
+        .connected = [&](auto&&) {
+          other_client_connected = true;
+        },
     });
     other_client->async_start();
     expect(wait_until([&] {
@@ -2389,11 +2780,13 @@ int main() {
     test_server server(dispatcher,
                        server_socket_file_path,
                        options);
-    server->bound.connect([&] {
-      server_bound = true;
-    });
-    server->peer_connected.connect([&](auto peer_id, auto&&) {
-      connected_peer_id = peer_id;
+    auto server_subscription = server->connect({
+        .bound = [&] {
+          server_bound = true;
+        },
+        .peer_connected = [&](auto peer_id, auto&&) {
+          connected_peer_id = peer_id;
+        },
     });
     server->async_start();
     expect(wait_until([&] {
@@ -2404,14 +2797,16 @@ int main() {
     test_client client(dispatcher,
                        server_socket_file_path,
                        options);
-    client->connected.connect([&](auto&&) {
-      client_connected = true;
-    });
-    client->closed.connect([&] {
-      ++client_closed_count;
-    });
-    client->request_received.connect([&](auto, auto&&) {
-      ++client_request_received_count;
+    auto client_subscription = client->connect({
+        .connected = [&](auto&&) {
+          client_connected = true;
+        },
+        .closed = [&] {
+          ++client_closed_count;
+        },
+        .request_received = [&](auto, auto&&) {
+          ++client_request_received_count;
+        },
     });
     client->async_start();
     expect(wait_until([&] {
@@ -2484,14 +2879,16 @@ int main() {
     test_server server(dispatcher,
                        server_socket_file_path,
                        options);
-    server->bound.connect([&] {
-      server_bound = true;
-    });
-    server->peer_connected.connect([&](auto peer_id, auto&&) {
-      connected_peer_id = peer_id;
-    });
-    server->received.connect([&](auto, auto&& buffer) {
-      server_received_count += buffer->size();
+    auto server_subscription = server->connect({
+        .bound = [&] {
+          server_bound = true;
+        },
+        .peer_connected = [&](auto peer_id, auto&&) {
+          connected_peer_id = peer_id;
+        },
+        .received = [&](auto, auto&& buffer) {
+          server_received_count += buffer->size();
+        },
     });
     server->async_start();
     expect(wait_until([&] {
@@ -2502,14 +2899,16 @@ int main() {
     test_client client(dispatcher,
                        server_socket_file_path,
                        options);
-    client->connected.connect([&](auto&&) {
-      client_connected = true;
-    });
-    client->closed.connect([&] {
-      ++client_closed_count;
-    });
-    client->request_received.connect([&](auto, auto&&) {
-      ++client_request_received_count;
+    auto client_subscription = client->connect({
+        .connected = [&](auto&&) {
+          client_connected = true;
+        },
+        .closed = [&] {
+          ++client_closed_count;
+        },
+        .request_received = [&](auto, auto&&) {
+          ++client_request_received_count;
+        },
     });
     client->async_start();
     expect(wait_until([&] {
@@ -2576,18 +2975,20 @@ int main() {
     test_server server(dispatcher,
                        server_socket_file_path,
                        options);
-    server->bound.connect([&] {
-      server_bound = true;
-    });
-    server->peer_connected.connect([&](auto peer_id, auto&&) {
-      if (target_peer_id == 0) {
-        target_peer_id = peer_id;
-      } else {
-        other_peer_id = peer_id;
-      }
-    });
-    server->received.connect([&](auto, auto&& buffer) {
-      server_received_count += buffer->size();
+    auto server_subscription = server->connect({
+        .bound = [&] {
+          server_bound = true;
+        },
+        .peer_connected = [&](auto peer_id, auto&&) {
+          if (target_peer_id == 0) {
+            target_peer_id = peer_id;
+          } else {
+            other_peer_id = peer_id;
+          }
+        },
+        .received = [&](auto, auto&& buffer) {
+          server_received_count += buffer->size();
+        },
     });
     server->async_start();
     expect(wait_until([&] {
@@ -2598,14 +2999,16 @@ int main() {
     test_client target_client(dispatcher,
                               server_socket_file_path,
                               options);
-    target_client->connected.connect([&](auto&&) {
-      target_client_connected = true;
-    });
-    target_client->closed.connect([&] {
-      ++target_client_closed_count;
-    });
-    target_client->request_received.connect([&](auto, auto&&) {
-      ++target_request_received_count;
+    auto target_client_subscription = target_client->connect({
+        .connected = [&](auto&&) {
+          target_client_connected = true;
+        },
+        .closed = [&] {
+          ++target_client_closed_count;
+        },
+        .request_received = [&](auto, auto&&) {
+          ++target_request_received_count;
+        },
     });
     target_client->async_start();
     expect(wait_until([&] {
@@ -2619,11 +3022,13 @@ int main() {
     test_client other_client(dispatcher,
                              server_socket_file_path,
                              options);
-    other_client->connected.connect([&](auto&&) {
-      other_client_connected = true;
-    });
-    other_client->closed.connect([&] {
-      ++other_client_closed_count;
+    auto other_client_subscription = other_client->connect({
+        .connected = [&](auto&&) {
+          other_client_connected = true;
+        },
+        .closed = [&] {
+          ++other_client_closed_count;
+        },
     });
     other_client->async_start();
     expect(wait_until([&] {
@@ -2688,11 +3093,13 @@ int main() {
     test_server server(dispatcher,
                        server_socket_file_path,
                        options);
-    server->bound.connect([&] {
-      server_bound = true;
-    });
-    server->peer_connected.connect([&](auto peer_id, auto&&) {
-      connected_peer_id = peer_id;
+    auto server_subscription = server->connect({
+        .bound = [&] {
+          server_bound = true;
+        },
+        .peer_connected = [&](auto peer_id, auto&&) {
+          connected_peer_id = peer_id;
+        },
     });
     server->async_start();
     expect(wait_until([&] {
@@ -2703,11 +3110,13 @@ int main() {
     test_client client(dispatcher,
                        server_socket_file_path,
                        options);
-    client->connected.connect([&](auto&&) {
-      client_connected = true;
-    });
-    client->request_received.connect([&](auto, auto&&) {
-      ++client_request_received_count;
+    auto client_subscription = client->connect({
+        .connected = [&](auto&&) {
+          client_connected = true;
+        },
+        .request_received = [&](auto, auto&&) {
+          ++client_request_received_count;
+        },
     });
     client->async_start();
     expect(wait_until([&] {
@@ -2777,11 +3186,13 @@ int main() {
           });
       std::atomic_size_t bound_count = 0;
       std::atomic_size_t connected_count = 0;
-      server->bound.connect([&] {
-        ++bound_count;
-      });
-      server->peer_connected.connect([&](auto, const auto&) {
-        ++connected_count;
+      auto server_subscription = server->connect({
+          .bound = [&] {
+            ++bound_count;
+          },
+          .peer_connected = [&](auto, const auto&) {
+            ++connected_count;
+          },
       });
       server->async_start();
       expect(wait_until([&] {
@@ -2885,25 +3296,31 @@ int main() {
           dispatcher, server_socket_file_path, make_options().server,
           pqrs::unix_domain_stream::default_verify_peer);
       std::promise<void> bound;
-      server->bound.connect([&] {
-        bound.set_value();
+      auto server_subscription = server->connect({
+          .bound = [&] {
+            bound.set_value();
+          },
       });
       server->async_start();
       expect(bound.get_future().wait_for(std::chrono::seconds(3)) == std::future_status::ready);
 
       std::promise<pqrs::unix_domain_stream::peer_id> connected;
-      server->peer_connected.connect([&](auto id, const auto&) {
-        connected.set_value(id);
+      auto server_peer_connected_subscription = server->connect({
+          .peer_connected = [&](auto id, const auto&) {
+            connected.set_value(id);
+          },
       });
       asio::io_context io_ctx;
       asio::local::stream_protocol::socket socket(io_ctx);
       socket.connect(asio::local::stream_protocol::endpoint(server_socket_file_path));
       auto id = connected.get_future().get();
       std::atomic_size_t closed_count = 0;
-      server->peer_closed.connect([&](auto closed_id) {
-        expect(closed_id == id);
-        expect(dispatcher->dispatcher_thread());
-        ++closed_count;
+      auto server_peer_closed_subscription = server->connect({
+          .peer_closed = [&](auto closed_id) {
+            expect(closed_id == id);
+            expect(dispatcher->dispatcher_thread());
+            ++closed_count;
+          },
       });
 
       // Observe peer destruction without extending its lifetime.
@@ -2974,14 +3391,18 @@ int main() {
         dispatcher, server_socket_file_path, make_options().server,
         pqrs::unix_domain_stream::default_verify_peer);
     std::promise<void> bound;
-    server->bound.connect([&] {
-      bound.set_value();
+    auto server_subscription = server->connect({
+        .bound = [&] {
+          bound.set_value();
+        },
     });
     server->async_start();
     expect(bound.get_future().wait_for(std::chrono::seconds(3)) == std::future_status::ready);
     std::promise<pqrs::unix_domain_stream::peer_id> connected;
-    server->peer_connected.connect([&](auto id, const auto&) {
-      connected.set_value(id);
+    auto server_peer_connected_subscription = server->connect({
+        .peer_connected = [&](auto id, const auto&) {
+          connected.set_value(id);
+        },
     });
     asio::io_context io_ctx;
     asio::local::stream_protocol::socket socket(io_ctx);
@@ -2989,16 +3410,18 @@ int main() {
     socket.non_blocking(true);
     auto id = connected.get_future().get();
     std::atomic_size_t closed_count = 0;
-    server->peer_closed.connect([&](auto closed_id) {
-      expect(closed_id == id);
-      expect(dispatcher->dispatcher_thread());
-      std::array<uint8_t, 1024> buffer;
-      asio::error_code error_code;
-      // Drain any heartbeat frames; an open socket would return would_block.
-      while (socket.read_some(asio::buffer(buffer), error_code) > 0) {
-      }
-      expect(error_code == asio::error::eof);
-      ++closed_count;
+    auto server_peer_closed_subscription = server->connect({
+        .peer_closed = [&](auto closed_id) {
+          expect(closed_id == id);
+          expect(dispatcher->dispatcher_thread());
+          std::array<uint8_t, 1024> buffer;
+          asio::error_code error_code;
+          // Drain any heartbeat frames; an open socket would return would_block.
+          while (socket.read_some(asio::buffer(buffer), error_code) > 0) {
+          }
+          expect(error_code == asio::error::eof);
+          ++closed_count;
+        },
     });
 
     // Pause the I/O thread after close_peer queues async_close, but before
@@ -3045,11 +3468,13 @@ int main() {
     test_server server(dispatcher,
                        server_socket_file_path,
                        options);
-    server->bound.connect([&] {
-      server_bound = true;
-    });
-    server->peer_connected.connect([&](auto peer_id, auto&&) {
-      connected_peer_id = peer_id;
+    auto server_subscription = server->connect({
+        .bound = [&] {
+          server_bound = true;
+        },
+        .peer_connected = [&](auto peer_id, auto&&) {
+          connected_peer_id = peer_id;
+        },
     });
     server->async_start();
     expect(wait_until([&] {
@@ -3060,11 +3485,13 @@ int main() {
     test_client client(dispatcher,
                        server_socket_file_path,
                        options);
-    client->connected.connect([&](auto&&) {
-      client_connected = true;
-    });
-    client->request_received.connect([&](auto, auto&&) {
-      ++client_request_received_count;
+    auto client_subscription = client->connect({
+        .connected = [&](auto&&) {
+          client_connected = true;
+        },
+        .request_received = [&](auto, auto&&) {
+          ++client_request_received_count;
+        },
     });
     client->async_start();
     expect(wait_until([&] {
@@ -3121,11 +3548,13 @@ int main() {
     test_server server(dispatcher,
                        server_socket_file_path,
                        options);
-    server->bound.connect([&] {
-      server_bound = true;
-    });
-    server->peer_connected.connect([&](auto peer_id, auto&&) {
-      connected_peer_id = peer_id;
+    auto server_subscription = server->connect({
+        .bound = [&] {
+          server_bound = true;
+        },
+        .peer_connected = [&](auto peer_id, auto&&) {
+          connected_peer_id = peer_id;
+        },
     });
     server->async_start();
     expect(wait_until([&] {
@@ -3136,11 +3565,13 @@ int main() {
     test_client client(dispatcher,
                        server_socket_file_path,
                        options);
-    client->connected.connect([&](auto&&) {
-      client_connected = true;
-    });
-    client->request_received.connect([&](auto, auto&&) {
-      ++client_request_received_count;
+    auto client_subscription = client->connect({
+        .connected = [&](auto&&) {
+          client_connected = true;
+        },
+        .request_received = [&](auto, auto&&) {
+          ++client_request_received_count;
+        },
     });
     client->async_start();
     expect(wait_until([&] {
@@ -3234,9 +3665,11 @@ int main() {
     test_client client(dispatcher,
                        server_socket_file_path,
                        options);
-    client->connect_failed.connect([&](auto&& error_code) {
-      expect(static_cast<bool>(error_code));
-      ++connect_failed_count;
+    auto client_connect_failed_subscription = client->connect({
+        .connect_failed = [&](auto&& error_code) {
+          expect(static_cast<bool>(error_code));
+          ++connect_failed_count;
+        },
     });
     client->async_start();
 
@@ -3278,9 +3711,11 @@ int main() {
     test_client client(dispatcher,
                        server_socket_file_path,
                        options);
-    client->connect_failed.connect([&](auto&& error_code) {
-      expect(static_cast<bool>(error_code));
-      ++connect_failed_count;
+    auto client_connect_failed_subscription = client->connect({
+        .connect_failed = [&](auto&& error_code) {
+          expect(static_cast<bool>(error_code));
+          ++connect_failed_count;
+        },
     });
     client->async_start();
 
@@ -3312,11 +3747,13 @@ int main() {
     test_client client(dispatcher,
                        server_socket_file_path,
                        options);
-    client->connected.connect([&](auto&&) {
-      ++connected_count;
-    });
-    client->connect_failed.connect([&](auto&&) {
-      ++connect_failed_count;
+    auto client_subscription = client->connect({
+        .connected = [&](auto&&) {
+          ++connected_count;
+        },
+        .connect_failed = [&](auto&&) {
+          ++connect_failed_count;
+        },
     });
     client->async_start();
 
@@ -3330,8 +3767,10 @@ int main() {
     test_server server(dispatcher,
                        server_socket_file_path,
                        options);
-    server->bound.connect([&] {
-      server_bound = true;
+    auto server_subscription = server->connect({
+        .bound = [&] {
+          server_bound = true;
+        },
     });
     server->async_start();
     expect(wait_until([&] {
@@ -3367,11 +3806,13 @@ int main() {
     test_server server(dispatcher,
                        server_socket_file_path,
                        options);
-    server->bound.connect([&] {
-      server_bound = true;
-    });
-    server->received.connect([&](auto peer_id, auto&& buffer) {
-      server->async_send(peer_id, *buffer);
+    auto server_subscription = server->connect({
+        .bound = [&] {
+          server_bound = true;
+        },
+        .received = [&](auto peer_id, auto&& buffer) {
+          server->async_send(peer_id, *buffer);
+        },
     });
     server->async_start();
     expect(wait_until([&] {
@@ -3381,11 +3822,13 @@ int main() {
     test_client client(dispatcher,
                        server_socket_file_path,
                        options);
-    client->connected.connect([&](auto&&) {
-      ++client_connected_count;
-    });
-    client->received.connect([&](auto&& buffer) {
-      client_received_count += buffer->size();
+    auto client_subscription = client->connect({
+        .connected = [&](auto&&) {
+          ++client_connected_count;
+        },
+        .received = [&](auto&& buffer) {
+          client_received_count += buffer->size();
+        },
     });
     client->async_start();
     expect(wait_until([&] {
@@ -3429,11 +3872,13 @@ int main() {
     test_client client(dispatcher,
                        server_socket_file_path,
                        options);
-    client->connected.connect([&](auto&&) {
-      ++connected_count;
-    });
-    client->connect_failed.connect([&](auto&&) {
-      ++connect_failed_count;
+    auto client_subscription = client->connect({
+        .connected = [&](auto&&) {
+          ++connected_count;
+        },
+        .connect_failed = [&](auto&&) {
+          ++connect_failed_count;
+        },
     });
     client->async_start();
 
@@ -3450,8 +3895,10 @@ int main() {
     test_server server(dispatcher,
                        server_socket_file_path,
                        options);
-    server->bound.connect([&] {
-      server_bound = true;
+    auto server_subscription = server->connect({
+        .bound = [&] {
+          server_bound = true;
+        },
     });
     server->async_start();
     expect(wait_until([&] {
@@ -3500,8 +3947,10 @@ int main() {
     test_server server(dispatcher,
                        server_socket_file_path,
                        options);
-    server->bound.connect([&] {
-      server_bound = true;
+    auto server_subscription = server->connect({
+        .bound = [&] {
+          server_bound = true;
+        },
     });
     server->async_start();
     expect(wait_until([&] {
@@ -3512,12 +3961,14 @@ int main() {
     test_client client(dispatcher,
                        server_socket_file_path,
                        options);
-    client->connected.connect([&](auto&&) {
-      client_connected = true;
-    });
-    client->error_occurred.connect([&](auto&& error_code) {
-      expect(error_code == asio::error::no_buffer_space);
-      error_occurred = true;
+    auto client_subscription = client->connect({
+        .connected = [&](auto&&) {
+          client_connected = true;
+        },
+        .error_occurred = [&](auto&& error_code) {
+          expect(error_code == asio::error::no_buffer_space);
+          error_occurred = true;
+        },
     });
     client->async_start();
     expect(wait_until([&] {
@@ -3565,11 +4016,13 @@ int main() {
             dispatcher, server_socket_file_path, options, pqrs::unix_domain_stream::default_verify_peer);
         std::atomic_size_t bound_count = 0;
         std::atomic_size_t closed_count = 0;
-        server->bound.connect([&] {
-          ++bound_count;
-        });
-        server->closed.connect([&] {
-          ++closed_count;
+        auto server_subscription = server->connect({
+            .bound = [&] {
+              ++bound_count;
+            },
+            .closed = [&] {
+              ++closed_count;
+            },
         });
         server->async_start();
         expect(wait_until([&] {
@@ -3661,15 +4114,17 @@ int main() {
             invoke_on_io_context(old_timeout);
           } else {
             server->enqueue_to_dispatcher([old_peer, event] {
+              using pqrs::unix_domain_stream::impl::peer_test_access;
+              using peer_handlers = pqrs::unix_domain_stream::impl::peer::handlers;
               switch (event) {
                 case late_event::response:
-                  old_peer->health_check_response_received();
+                  peer_test_access::emit(*old_peer, &peer_handlers::health_check_response_received);
                   break;
                 case late_event::error:
-                  old_peer->error_occurred(asio::error::connection_reset);
+                  peer_test_access::emit(*old_peer, &peer_handlers::error_occurred, asio::error::connection_reset);
                   break;
                 case late_event::closed:
-                  old_peer->closed();
+                  peer_test_access::emit(*old_peer, &peer_handlers::closed);
                   break;
                 case late_event::timeout:
                   break;
@@ -3746,17 +4201,19 @@ int main() {
           ++verify_peer_count;
           return true;
         });
-    server->bound.connect([&] {
-      ++bound_count;
-    });
-    server->closed.connect([&] {
-      ++closed_count;
-    });
-    server->peer_connected.connect([&](auto, auto&&) {
-      ++peer_connected_count;
-    });
-    server->received.connect([&](auto peer_id, auto&& buffer) {
-      server->async_send(peer_id, *buffer);
+    auto server_subscription = server->connect({
+        .bound = [&] {
+          ++bound_count;
+        },
+        .closed = [&] {
+          ++closed_count;
+        },
+        .peer_connected = [&](auto, auto&&) {
+          ++peer_connected_count;
+        },
+        .received = [&](auto peer_id, auto&& buffer) {
+          server->async_send(peer_id, *buffer);
+        },
     });
     server->async_start();
 
@@ -3782,11 +4239,13 @@ int main() {
     test_client client(dispatcher,
                        server_socket_file_path,
                        options);
-    client->connected.connect([&](auto&&) {
-      client_connected = true;
-    });
-    client->received.connect([&](auto&& buffer) {
-      client_received_count += buffer->size();
+    auto client_subscription = client->connect({
+        .connected = [&](auto&&) {
+          client_connected = true;
+        },
+        .received = [&](auto&& buffer) {
+          client_received_count += buffer->size();
+        },
     });
     client->async_start();
 
@@ -3837,15 +4296,17 @@ int main() {
     test_server server(dispatcher,
                        server_socket_file_path,
                        options);
-    server->bound.connect([&] {
-      server_bound = true;
-    });
-    server->peer_error_occurred.connect([&](auto, auto&& error_code) {
-      expect(error_code == asio::error::timed_out);
-      peer_error_occurred = true;
-    });
-    server->peer_closed.connect([&](auto) {
-      peer_closed = true;
+    auto server_subscription = server->connect({
+        .bound = [&] {
+          server_bound = true;
+        },
+        .peer_closed = [&](auto) {
+          peer_closed = true;
+        },
+        .peer_error_occurred = [&](auto, auto&& error_code) {
+          expect(error_code == asio::error::timed_out);
+          peer_error_occurred = true;
+        },
     });
     server->async_start();
     expect(wait_until([&] {
@@ -3906,21 +4367,23 @@ int main() {
     test_server server(dispatcher,
                        server_socket_file_path,
                        options);
-    server->bound.connect([&] {
-      server_bound = true;
-    });
-    server->peer_connected.connect([&](auto, auto&&) {
-      ++peer_connected_count;
-    });
-    server->peer_error_occurred.connect([&](auto, auto&& error_code) {
-      if (error_code == asio::error::message_size) {
-        ++message_size_error_count;
-      } else if (error_code == asio::error::invalid_argument) {
-        ++invalid_argument_error_count;
-      }
-    });
-    server->peer_closed.connect([&](auto) {
-      ++peer_closed_count;
+    auto server_subscription = server->connect({
+        .bound = [&] {
+          server_bound = true;
+        },
+        .peer_connected = [&](auto, auto&&) {
+          ++peer_connected_count;
+        },
+        .peer_closed = [&](auto) {
+          ++peer_closed_count;
+        },
+        .peer_error_occurred = [&](auto, auto&& error_code) {
+          if (error_code == asio::error::message_size) {
+            ++message_size_error_count;
+          } else if (error_code == asio::error::invalid_argument) {
+            ++invalid_argument_error_count;
+          }
+        },
     });
     server->async_start();
     expect(wait_until([&] {
@@ -4057,18 +4520,20 @@ int main() {
     test_server server(dispatcher,
                        server_socket_file_path,
                        options);
-    server->bound.connect([&] {
-      server_bound = true;
-    });
-    server->peer_connected.connect([&](auto, auto&&) {
-      peer_connected = true;
-    });
-    server->peer_error_occurred.connect([&](auto, auto&& error_code) {
-      expect(error_code == asio::error::timed_out);
-      peer_error_occurred = true;
-    });
-    server->peer_closed.connect([&](auto) {
-      peer_closed = true;
+    auto server_subscription = server->connect({
+        .bound = [&] {
+          server_bound = true;
+        },
+        .peer_connected = [&](auto, auto&&) {
+          peer_connected = true;
+        },
+        .peer_closed = [&](auto) {
+          peer_closed = true;
+        },
+        .peer_error_occurred = [&](auto, auto&& error_code) {
+          expect(error_code == asio::error::timed_out);
+          peer_error_occurred = true;
+        },
     });
     server->async_start();
     expect(wait_until([&] {
@@ -4129,12 +4594,14 @@ int main() {
     test_server server(dispatcher,
                        server_socket_file_path,
                        options);
-    server->bound.connect([&] {
-      server_bound = true;
-    });
-    server->received.connect([&](auto peer_id, auto&& buffer) {
-      server_received_count += buffer->size();
-      server->async_send(peer_id, *buffer);
+    auto server_subscription = server->connect({
+        .bound = [&] {
+          server_bound = true;
+        },
+        .received = [&](auto peer_id, auto&& buffer) {
+          server_received_count += buffer->size();
+          server->async_send(peer_id, *buffer);
+        },
     });
     server->async_start();
     expect(wait_until([&] {
@@ -4144,11 +4611,13 @@ int main() {
     test_client client(dispatcher,
                        server_socket_file_path,
                        options);
-    client->connected.connect([&](auto&&) {
-      client_connected = true;
-    });
-    client->received.connect([&](auto&& buffer) {
-      client_received_count += buffer->size();
+    auto client_subscription = client->connect({
+        .connected = [&](auto&&) {
+          client_connected = true;
+        },
+        .received = [&](auto&& buffer) {
+          client_received_count += buffer->size();
+        },
     });
     client->async_start();
     expect(wait_until([&] {

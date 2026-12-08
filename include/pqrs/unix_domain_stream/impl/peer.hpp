@@ -6,12 +6,13 @@
 
 #include "../options.hpp"
 #include "asio_helper.hpp"
+#include "handler_signal.hpp"
+#include "operation_deadline.hpp"
 #include "protocol.hpp"
 #include <algorithm>
 #include <atomic>
 #include <deque>
 #include <functional>
-#include <nod/nod.hpp>
 #include <pqrs/dispatcher.hpp>
 #include <pqrs/gsl.hpp>
 
@@ -24,17 +25,19 @@ private:
   pqrs::dispatcher::extra::dispatcher_client_constructor_exception_guard dispatcher_client_constructor_exception_guard_{*this};
 
 public:
-  nod::signal<void()> ready;
-  nod::signal<void(not_null_shared_ptr_t<std::vector<uint8_t>>)> received;
-  nod::signal<void(uint64_t,
-                   not_null_shared_ptr_t<std::vector<uint8_t>>)>
-      request_received;
-  nod::signal<void(uint64_t,
-                   not_null_shared_ptr_t<std::vector<uint8_t>>)>
-      response_received;
-  nod::signal<void()> health_check_response_received;
-  nod::signal<void(const asio::error_code&)> error_occurred;
-  nod::signal<void()> closed;
+  struct handlers final {
+    std::function<void()> ready{};
+    std::function<void(not_null_shared_ptr_t<const std::vector<uint8_t>>)> received{};
+    std::function<void(uint64_t, not_null_shared_ptr_t<const std::vector<uint8_t>>)> request_received{};
+    std::function<void(uint64_t, not_null_shared_ptr_t<std::vector<uint8_t>>)> response_received{};
+    std::function<void()> health_check_response_received{};
+    std::function<void(const asio::error_code&)> error_occurred{};
+    std::function<void()> closed{};
+  };
+
+  void set_handlers(handlers&& callbacks) {
+    subscription_ = notifications_.connect(std::move(callbacks));
+  }
 
   peer(const peer&) = delete;
 
@@ -57,14 +60,8 @@ public:
     detach_from_dispatcher();
   }
 
-  void disconnect_all_signal_slots() {
-    ready.disconnect_all_slots();
-    received.disconnect_all_slots();
-    request_received.disconnect_all_slots();
-    response_received.disconnect_all_slots();
-    health_check_response_received.disconnect_all_slots();
-    error_occurred.disconnect_all_slots();
-    closed.disconnect_all_slots();
+  void stop_notifications() noexcept {
+    notifications_.close();
   }
 
   void async_start() {
@@ -90,32 +87,40 @@ public:
         });
   }
 
-  void async_send(const std::vector<uint8_t>& data) {
-    async_push_frame(protocol::make_user_data_frame(data));
+  // Called on the socket executor by the client or server.
+  void send(const std::vector<uint8_t>& data) {
+    push_frame(protocol::make_user_data_frame(data));
   }
 
-  void async_send_request(uint64_t request_id,
-                          const std::vector<uint8_t>& data) {
-    async_push_frame(protocol::make_request_frame(request_id, data));
+  void send_request(uint64_t request_id,
+                    const std::vector<uint8_t>& data) {
+    push_frame(protocol::make_request_frame(request_id, data));
   }
 
-  void async_send_response(uint64_t request_id,
-                           const std::vector<uint8_t>& data) {
-    async_push_frame(protocol::make_response_frame(request_id, data));
+  void send_response(uint64_t request_id,
+                     const std::vector<uint8_t>& data) {
+    push_frame(protocol::make_response_frame(request_id, data));
   }
 
   void async_send_health_check() {
-    async_push_frame(protocol::make_health_check_frame());
+    asio::post(socket_.get_executor(), [self = shared_from_this()] {
+      self->push_frame(protocol::make_health_check_frame());
+    });
   }
 
 private:
-  void async_push_frame(std::vector<uint8_t> frame) {
-    asio::post(
-        socket_.get_executor(),
-        [self = shared_from_this(), frame = std::move(frame)]() mutable {
-          self->push_frame(std::move(frame));
-        });
-  }
+  friend class peer_test_access;
+
+  handler_signal<handlers,
+                 &handlers::ready,
+                 &handlers::received,
+                 &handlers::request_received,
+                 &handlers::response_received,
+                 &handlers::health_check_response_received,
+                 &handlers::error_occurred,
+                 &handlers::closed>
+      notifications_;
+  signal_slot::scoped_connection subscription_;
 
   // This method is executed in `io_ctx_thread_`.
   void start_heartbeat_timer() {
@@ -132,23 +137,15 @@ private:
 
   // This method is executed in `io_ctx_thread_`.
   void refresh_heartbeat_deadline() {
-    heartbeat_deadline_.expires_after(options_.common_parameters.heartbeat_timeout);
-
-    heartbeat_deadline_.async_wait([self = shared_from_this()](const auto& error_code) {
-      if (!error_code) {
-        self->handle_error(asio::error::timed_out);
-      }
+    heartbeat_deadline_.start(options_.common_parameters.heartbeat_timeout, [self = shared_from_this()] {
+      self->handle_error(asio::error::timed_out);
     });
   }
 
   // This method is executed in `io_ctx_thread_`.
   void start_ready_deadline() {
-    ready_deadline_.expires_after(std::chrono::milliseconds(100));
-
-    ready_deadline_.async_wait([self = shared_from_this()](const auto& error_code) {
-      if (!error_code) {
-        self->ensure_ready();
-      }
+    ready_deadline_.start(std::chrono::milliseconds(100), [self = shared_from_this()] {
+      self->ensure_ready();
     });
   }
 
@@ -162,7 +159,7 @@ private:
     ready_deadline_.cancel();
 
     enqueue_to_dispatcher([this] {
-      ready();
+      notifications_.emit(&handlers::ready);
     });
   }
 
@@ -245,10 +242,10 @@ private:
                 return;
               }
 
-              not_null_shared_ptr_t<std::vector<uint8_t>> v(std::make_shared<std::vector<uint8_t>>(std::begin(self->read_body_) + protocol::type_size,
-                                                                                                   std::end(self->read_body_)));
+              not_null_shared_ptr_t<const std::vector<uint8_t>> v(std::make_shared<const std::vector<uint8_t>>(std::begin(self->read_body_) + protocol::type_size,
+                                                                                                               std::end(self->read_body_)));
               self->enqueue_to_dispatcher([p = self.get(), v] {
-                p->received(v);
+                p->notifications_.emit(&handlers::received, v);
               });
               break;
             }
@@ -265,18 +262,20 @@ private:
 
               auto request_id = protocol::decode_uint64(self->read_body_,
                                                         protocol::type_size);
-              not_null_shared_ptr_t<std::vector<uint8_t>> v(std::make_shared<std::vector<uint8_t>>(std::begin(self->read_body_) + protocol::type_size + protocol::request_id_size,
-                                                                                                   std::end(self->read_body_)));
+              auto begin = std::begin(self->read_body_) + protocol::type_size + protocol::request_id_size;
+              auto end = std::end(self->read_body_);
 
               if (type == protocol::message_type::request) {
+                not_null_shared_ptr_t<const std::vector<uint8_t>> v(std::make_shared<const std::vector<uint8_t>>(begin, end));
                 self->enqueue_to_dispatcher([p = self.get(), request_id, v] {
-                  p->request_received(request_id,
-                                      v);
+                  p->notifications_.emit(&handlers::request_received, request_id,
+                                         v);
                 });
               } else {
+                not_null_shared_ptr_t<std::vector<uint8_t>> v(std::make_shared<std::vector<uint8_t>>(begin, end));
                 self->enqueue_to_dispatcher([p = self.get(), request_id, v] {
-                  p->response_received(request_id,
-                                       v);
+                  p->notifications_.emit(&handlers::response_received, request_id,
+                                         v);
                 });
               }
               break;
@@ -293,7 +292,7 @@ private:
 
             case protocol::message_type::health_check_response:
               self->enqueue_to_dispatcher([p = self.get()] {
-                p->health_check_response_received();
+                p->notifications_.emit(&handlers::health_check_response_received);
               });
               break;
 
@@ -308,12 +307,8 @@ private:
 
   // This method is executed in `io_ctx_thread_`.
   void start_read_deadline() {
-    read_deadline_.expires_after(options_.common_parameters.read_timeout);
-
-    read_deadline_.async_wait([self = shared_from_this()](const auto& error_code) {
-      if (!error_code) {
-        self->handle_error(asio::error::timed_out);
-      }
+    read_deadline_.start(options_.common_parameters.read_timeout, [self = shared_from_this()] {
+      self->handle_error(asio::error::timed_out);
     });
   }
 
@@ -378,12 +373,8 @@ private:
       return;
     }
 
-    write_deadline_.expires_after(options_.common_parameters.write_timeout);
-
-    write_deadline_.async_wait([self = shared_from_this()](const auto& error_code) {
-      if (!error_code) {
-        self->handle_error(asio::error::timed_out);
-      }
+    write_deadline_.start(options_.common_parameters.write_timeout, [self = shared_from_this()] {
+      self->handle_error(asio::error::timed_out);
     });
 
     asio::async_write(
@@ -417,7 +408,7 @@ private:
     }
 
     enqueue_to_dispatcher([this, error_code] {
-      error_occurred(error_code);
+      notifications_.emit(&handlers::error_occurred, error_code);
     });
 
     close();
@@ -435,7 +426,7 @@ private:
 
     if (socket_was_open) {
       enqueue_to_dispatcher([this] {
-        closed();
+        notifications_.emit(&handlers::closed);
       });
     }
   }
@@ -460,11 +451,11 @@ private:
   std::atomic_bool closed_on_executor_{false};
   bool ready_{false};
   bool close_after_write_{false};
-  asio::steady_timer ready_deadline_{socket_.get_executor()};
+  operation_deadline ready_deadline_{socket_.get_executor()};
   asio::steady_timer heartbeat_timer_{socket_.get_executor()};
-  asio::steady_timer heartbeat_deadline_{socket_.get_executor()};
-  asio::steady_timer read_deadline_{socket_.get_executor()};
-  asio::steady_timer write_deadline_{socket_.get_executor()};
+  operation_deadline heartbeat_deadline_{socket_.get_executor()};
+  operation_deadline read_deadline_{socket_.get_executor()};
+  operation_deadline write_deadline_{socket_.get_executor()};
   std::array<uint8_t, protocol::header_size> read_header_;
   std::vector<uint8_t> read_body_;
   std::deque<std::vector<uint8_t>> write_queue_;

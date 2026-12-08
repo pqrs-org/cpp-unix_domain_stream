@@ -7,10 +7,12 @@
 // `pqrs::unix_domain_stream::client` can be used safely in a multi-threaded environment.
 
 #include "impl/credentials.hpp"
+#include "impl/handler_signal.hpp"
 #include "impl/notification_scope.hpp"
 #include "impl/peer.hpp"
 #include "impl/request_manager.hpp"
 #include "impl/runtime.hpp"
+#include "impl/send_submission_queue.hpp"
 #include "options.hpp"
 #include "peer_credentials.hpp"
 #include "types.hpp"
@@ -18,9 +20,9 @@
 #include <filesystem>
 #include <functional>
 #include <memory>
-#include <nod/nod.hpp>
 #include <optional>
 #include <pqrs/dispatcher.hpp>
+#include <stdexcept>
 #include <vector>
 
 namespace pqrs::unix_domain_stream {
@@ -38,15 +40,23 @@ private:
   pqrs::dispatcher::extra::dispatcher_client_constructor_exception_guard dispatcher_client_constructor_exception_guard_{*this};
 
 public:
-  nod::signal<void(const peer_credentials&)> connected;
-  nod::signal<void(const peer_credentials&)> peer_verification_failed;
-  nod::signal<void(const asio::error_code&)> connect_failed;
-  nod::signal<void()> closed;
-  nod::signal<void(const asio::error_code&)> error_occurred;
-  nod::signal<void(not_null_shared_ptr_t<std::vector<uint8_t>>)> received;
-  nod::signal<void(request_id,
-                   not_null_shared_ptr_t<std::vector<uint8_t>>)>
-      request_received;
+  struct handlers final {
+    std::function<void(const peer_credentials&)> connected{};
+    std::function<void(const peer_credentials&)> peer_verification_failed{};
+    std::function<void(const asio::error_code&)> connect_failed{};
+    std::function<void()> closed{};
+    std::function<void(const asio::error_code&)> error_occurred{};
+    std::function<void(not_null_shared_ptr_t<const std::vector<uint8_t>>)> received{};
+    std::function<void(request_id, not_null_shared_ptr_t<const std::vector<uint8_t>>)> request_received{};
+  };
+
+  [[nodiscard]] signal_slot::scoped_connection connect(const handlers& callbacks) const {
+    return notifications_.connect(callbacks);
+  }
+
+  [[nodiscard]] signal_slot::scoped_connection connect(handlers&& callbacks) const {
+    return notifications_.connect(std::move(callbacks));
+  }
 
   client_state(const client_state&) = delete;
 
@@ -72,18 +82,10 @@ public:
 
     auto shared_self = shared_from_this();
 
-    detach_from_dispatcher([this] {
-      notification_scope_.stop();
-      reconnect_task_.cancel();
-
-      connected.disconnect_all_slots();
-      peer_verification_failed.disconnect_all_slots();
-      connect_failed.disconnect_all_slots();
-      closed.disconnect_all_slots();
-      error_occurred.disconnect_all_slots();
-      received.disconnect_all_slots();
-      request_received.disconnect_all_slots();
-    });
+    // Detach queued notifications even when the dispatcher has already stopped.
+    detach_from_dispatcher();
+    notification_scope_.stop();
+    notifications_.close();
 
     asio::post(
         io_ctx_,
@@ -91,7 +93,7 @@ public:
           shared_self->close_connecting_socket();
 
           if (shared_self->peer_) {
-            shared_self->peer_->disconnect_all_signal_slots();
+            shared_self->peer_->stop_notifications();
           }
 
           shared_self->close_peer(asio::error::operation_aborted);
@@ -123,51 +125,58 @@ public:
     });
   }
 
-  void async_send(const std::vector<uint8_t>& data) {
+  bool async_send(const std::vector<uint8_t>& data) {
     auto weak_self = weak_from_this();
 
-    asio::post(
+    return send_submissions_.post(
         io_ctx_,
-        [weak_self, data] {
+        data,
+        [weak_self](const auto& data) {
           if (auto self = weak_self.lock();
               self &&
               self->peer_) {
-            self->peer_->async_send(data);
+            self->peer_->send(data);
           }
         });
   }
 
-  void async_respond(request_id request_id_value,
+  bool async_respond(request_id request_id_value,
                      const std::vector<uint8_t>& data) {
     auto weak_self = weak_from_this();
 
-    asio::post(
+    return send_submissions_.post(
         io_ctx_,
-        [weak_self, request_id_value, data] {
+        data,
+        [weak_self, request_id_value](const auto& data) {
           if (auto self = weak_self.lock();
               self &&
               self->peer_) {
-            self->peer_->async_send_response(request_id_value,
-                                             data);
+            self->peer_->send_response(request_id_value,
+                                       data);
           }
         });
   }
 
-  void async_request(const std::vector<uint8_t>& data,
+  bool async_request(const std::vector<uint8_t>& data,
                      async_request_callback callback) {
-    async_request(data,
-                  options_.common_parameters.read_timeout,
-                  callback);
+    return async_request(data,
+                         options_.common_parameters.read_timeout,
+                         std::move(callback));
   }
 
-  void async_request(const std::vector<uint8_t>& data,
+  bool async_request(const std::vector<uint8_t>& data,
                      std::chrono::milliseconds timeout,
                      async_request_callback callback) {
+    if (!callback) {
+      throw std::invalid_argument("async_request requires a completion handler");
+    }
+
     auto weak_self = weak_from_this();
 
-    asio::post(
+    return send_submissions_.post(
         io_ctx_,
-        [weak_self, data, timeout, callback] {
+        data,
+        [weak_self, timeout, callback = std::move(callback)](const auto& data) {
           auto self = weak_self.lock();
           if (!self) {
             return;
@@ -180,6 +189,16 @@ public:
   }
 
 private:
+  handler_signal<handlers,
+                 &handlers::connected,
+                 &handlers::peer_verification_failed,
+                 &handlers::connect_failed,
+                 &handlers::closed,
+                 &handlers::error_occurred,
+                 &handlers::received,
+                 &handlers::request_received>
+      notifications_;
+
   friend class client_test_access;
 
   // This method is executed in the dispatcher thread.
@@ -221,7 +240,7 @@ private:
             self->notification_scope_.enqueue(
                 notification_token,
                 [self, endpoint_error_code] {
-                  self->connect_failed(endpoint_error_code);
+                  self->notifications_.emit(&handlers::connect_failed, endpoint_error_code);
                   self->schedule_reconnect();
                 });
             return;
@@ -247,7 +266,7 @@ private:
                   self->notification_scope_.enqueue(
                       notification_token,
                       [self, error_code] {
-                        self->connect_failed(error_code);
+                        self->notifications_.emit(&handlers::connect_failed, error_code);
                         self->schedule_reconnect();
                       });
                   return;
@@ -336,9 +355,9 @@ private:
 
       notification_scope_.enqueue(
           notification_token,
-          [this, credentials] {
-            peer_verification_failed(credentials);
-            schedule_reconnect();
+          [self = shared_from_this(), credentials] {
+            self->notifications_.emit(&handlers::peer_verification_failed, credentials);
+            self->schedule_reconnect();
           });
       return;
     }
@@ -350,134 +369,130 @@ private:
     auto weak_self = weak_from_this();
     auto weak_p = make_weak(p);
 
-    p->received.connect([weak_self, weak_p, notification_token](auto&& buffer) {
-      if (auto self = weak_self.lock();
-          self) {
-        auto weak_self = self->weak_from_this();
+    p->set_handlers({
+        .received = [weak_self, weak_p, notification_token](auto&& buffer) {
+          if (auto self = weak_self.lock();
+              self) {
+            auto weak_self = self->weak_from_this();
 
-        asio::post(
-            self->io_ctx_,
-            [weak_self, weak_p, buffer, notification_token] {
-              auto self = weak_self.lock();
-              auto p = weak_p.lock();
-              if (!self ||
-                  !p ||
-                  self->peer_ != p) {
-                return;
-              }
+            asio::post(
+                self->io_ctx_,
+                [weak_self, weak_p, buffer, notification_token] {
+                  auto self = weak_self.lock();
+                  auto p = weak_p.lock();
+                  if (!self ||
+                      !p ||
+                      self->peer_ != p) {
+                    return;
+                  }
 
-              self->notification_scope_.enqueue(
-                  notification_token,
-                  [self, buffer] {
-                    self->received(buffer);
-                  });
-            });
-      }
-    });
+                  self->notification_scope_.enqueue(
+                      notification_token,
+                      [self, buffer] {
+                        self->notifications_.emit(&handlers::received, buffer);
+                      });
+                });
+          }
+        },
+        .request_received = [weak_self, weak_p, notification_token](auto request_id, auto&& buffer) {
+          if (auto self = weak_self.lock();
+              self) {
+            auto weak_self = self->weak_from_this();
 
-    p->request_received.connect([weak_self, weak_p, notification_token](auto request_id,
-                                                                        auto&& buffer) {
-      if (auto self = weak_self.lock();
-          self) {
-        auto weak_self = self->weak_from_this();
+            asio::post(
+                self->io_ctx_,
+                [weak_self, weak_p, request_id, buffer, notification_token] {
+                  auto self = weak_self.lock();
+                  auto p = weak_p.lock();
+                  if (!self ||
+                      !p ||
+                      self->peer_ != p) {
+                    return;
+                  }
 
-        asio::post(
-            self->io_ctx_,
-            [weak_self, weak_p, request_id, buffer, notification_token] {
-              auto self = weak_self.lock();
-              auto p = weak_p.lock();
-              if (!self ||
-                  !p ||
-                  self->peer_ != p) {
-                return;
-              }
+                  self->notification_scope_.enqueue(
+                      notification_token,
+                      [self, request_id, buffer] {
+                        self->notifications_.emit(&handlers::request_received, request_id,
+                                                  buffer);
+                      });
+                });
+          }
+        },
+        .response_received = [weak_self, weak_p](auto request_id, auto&& buffer) {
+          if (auto self = weak_self.lock();
+              self) {
+            auto weak_self = self->weak_from_this();
 
-              self->notification_scope_.enqueue(
-                  notification_token,
-                  [self, request_id, buffer] {
-                    self->request_received(request_id,
-                                           buffer);
-                  });
-            });
-      }
-    });
+            asio::post(
+                self->io_ctx_,
+                [weak_self, weak_p, request_id, buffer] {
+                  auto self = weak_self.lock();
+                  auto p = weak_p.lock();
+                  if (self &&
+                      p &&
+                      self->peer_ == p) {
+                    self->request_manager_.complete(request_id,
+                                                    asio::error_code(),
+                                                    buffer);
+                  }
+                });
+          }
+        },
+        .error_occurred = [weak_self, weak_p, notification_token](auto&& error_code) {
+          if (auto self = weak_self.lock();
+              self) {
+            auto weak_self = self->weak_from_this();
 
-    p->response_received.connect([weak_self, weak_p](auto request_id,
-                                                     auto&& buffer) {
-      if (auto self = weak_self.lock();
-          self) {
-        auto weak_self = self->weak_from_this();
+            asio::post(
+                self->io_ctx_,
+                [weak_self, weak_p, error_code, notification_token] {
+                  auto self = weak_self.lock();
+                  auto p = weak_p.lock();
+                  if (!self ||
+                      !p ||
+                      self->peer_ != p) {
+                    return;
+                  }
 
-        asio::post(
-            self->io_ctx_,
-            [weak_self, weak_p, request_id, buffer] {
-              auto self = weak_self.lock();
-              auto p = weak_p.lock();
-              if (self &&
-                  p &&
-                  self->peer_ == p) {
-                self->request_manager_.complete(request_id,
-                                                asio::error_code(),
-                                                buffer);
-              }
-            });
-      }
-    });
+                  self->request_manager_.complete_all(error_code);
 
-    p->error_occurred.connect([weak_self, weak_p, notification_token](auto&& error_code) {
-      if (auto self = weak_self.lock();
-          self) {
-        auto weak_self = self->weak_from_this();
+                  self->notification_scope_.enqueue(
+                      notification_token,
+                      [self, error_code] {
+                        self->notifications_.emit(&handlers::error_occurred, error_code);
+                      });
+                });
+          }
+        },
+        .closed = [weak_self, weak_p, notification_token] {
+          if (auto self = weak_self.lock();
+              self) {
+            auto weak_self = self->weak_from_this();
 
-        asio::post(
-            self->io_ctx_,
-            [weak_self, weak_p, error_code, notification_token] {
-              auto self = weak_self.lock();
-              auto p = weak_p.lock();
-              if (!self ||
-                  !p ||
-                  self->peer_ != p) {
-                return;
-              }
+            asio::post(
+                self->io_ctx_,
+                [weak_self, weak_p, notification_token] {
+                  auto self = weak_self.lock();
+                  auto p = weak_p.lock();
+                  if (!self ||
+                      !p ||
+                      self->peer_ != p) {
+                    return;
+                  }
 
-              self->request_manager_.complete_all(error_code);
+                  self->request_manager_.complete_all(asio::error::connection_reset);
+                  self->peer_.reset();
 
-              self->notification_scope_.enqueue(
-                  notification_token,
-                  [self, error_code] {
-                    self->error_occurred(error_code);
-                  });
-            });
-      }
-    });
-
-    p->closed.connect([weak_self, weak_p, notification_token] {
-      if (auto self = weak_self.lock();
-          self) {
-        auto weak_self = self->weak_from_this();
-
-        asio::post(
-            self->io_ctx_,
-            [weak_self, weak_p, notification_token] {
-              auto self = weak_self.lock();
-              auto p = weak_p.lock();
-              if (!self ||
-                  !p ||
-                  self->peer_ != p) {
-                return;
-              }
-
-              self->request_manager_.complete_all(asio::error::connection_reset);
-              self->peer_.reset();
-
-              self->notification_scope_.enqueue(
-                  notification_token,
-                  [self] {
-                    self->closed();
-                    self->schedule_reconnect();
-                  });
-            });
-      }
+                  self->notification_scope_.enqueue(
+                      notification_token,
+                      [self] {
+                        self->notifications_.emit(&handlers::closed);
+                        self->schedule_reconnect();
+                      });
+                });
+          }
+        },
     });
 
     p->async_start();
@@ -493,7 +508,7 @@ private:
             self->notification_scope_.enqueue(
                 notification_token,
                 [self, credentials] {
-                  self->connected(credentials);
+                  self->notifications_.emit(&handlers::connected, credentials);
                 });
           }
         });
@@ -536,16 +551,16 @@ private:
                                        if (close_peer(asio::error::connection_reset)) {
                                          notification_scope_.enqueue(
                                              notification_token,
-                                             [this] {
-                                               closed();
-                                               schedule_reconnect();
+                                             [self = shared_from_this()] {
+                                               self->notifications_.emit(&handlers::closed);
+                                               self->schedule_reconnect();
                                              });
                                        }
                                      }
                                    });
 
-    peer_->async_send_request(id,
-                              data);
+    peer_->send_request(id,
+                        data);
   }
 
   // This method is executed in the shared I/O runtime thread.
@@ -567,6 +582,8 @@ private:
 
   notification_scope notification_scope_{*this};
   asio::io_context& io_ctx_{runtime::get_io_context()};
+  send_submission_queue send_submissions_{options_.common_parameters.max_pending_send_count,
+                                          options_.common_parameters.max_pending_send_bytes};
   request_manager request_manager_{io_ctx_,
                                    *this};
 
@@ -590,19 +607,19 @@ private:
   // Keep the guard first so member initialization failures also detach.
   pqrs::dispatcher::extra::dispatcher_client_constructor_exception_guard dispatcher_client_constructor_exception_guard_{*this};
 
-  // This member must be declared before the signal references below because
-  // members are initialized in declaration order.
   not_null_shared_ptr_t<impl::client_state> state_;
 
 public:
-  nod::signal<void(const peer_credentials&)>& connected;
-  nod::signal<void(const peer_credentials&)>& peer_verification_failed;
-  nod::signal<void(const asio::error_code&)>& connect_failed;
-  nod::signal<void()>& closed;
-  nod::signal<void(const asio::error_code&)>& error_occurred;
-  nod::signal<void(not_null_shared_ptr_t<std::vector<uint8_t>>)>& received;
-  nod::signal<void(request_id,
-                   not_null_shared_ptr_t<std::vector<uint8_t>>)>& request_received;
+  using handlers = impl::client_state::handlers;
+
+  // Retain the returned subscription to receive callbacks on the dispatcher.
+  [[nodiscard]] signal_slot::scoped_connection connect(const handlers& callbacks) const {
+    return state_->connect(callbacks);
+  }
+
+  [[nodiscard]] signal_slot::scoped_connection connect(handlers&& callbacks) const {
+    return state_->connect(std::move(callbacks));
+  }
 
   client(const client&) = delete;
 
@@ -614,21 +631,13 @@ public:
         state_(std::make_shared<impl::client_state>(weak_dispatcher,
                                                     socket_file_path,
                                                     options,
-                                                    std::move(verify_peer))),
-        connected(state_->connected),
-        peer_verification_failed(state_->peer_verification_failed),
-        connect_failed(state_->connect_failed),
-        closed(state_->closed),
-        error_occurred(state_->error_occurred),
-        received(state_->received),
-        request_received(state_->request_received) {
+                                                    std::move(verify_peer))) {
     dispatcher_client_constructor_exception_guard_.initialize();
   }
 
   ~client() override {
-    detach_from_dispatcher([this] {
-      state_->async_shutdown();
-    });
+    detach_from_dispatcher();
+    state_->async_shutdown();
   }
 
   void async_start() const {
@@ -643,28 +652,31 @@ public:
     state_->async_invalidate_connection();
   }
 
-  void async_send(const std::vector<uint8_t>& data) const {
-    state_->async_send(data);
+  // These submission methods return false if the pending send budget is full.
+  // async_request requires a nonempty completion and throws std::invalid_argument
+  // for an empty one. A request rejected by the budget has no completion.
+  bool async_send(const std::vector<uint8_t>& data) const {
+    return state_->async_send(data);
   }
 
-  void async_respond(request_id request_id_value,
+  bool async_respond(request_id request_id_value,
                      const std::vector<uint8_t>& data) const {
-    state_->async_respond(request_id_value,
-                          data);
+    return state_->async_respond(request_id_value,
+                                 data);
   }
 
-  void async_request(const std::vector<uint8_t>& data,
+  bool async_request(const std::vector<uint8_t>& data,
                      async_request_callback callback) const {
-    state_->async_request(data,
-                          callback);
+    return state_->async_request(data,
+                                 std::move(callback));
   }
 
-  void async_request(const std::vector<uint8_t>& data,
+  bool async_request(const std::vector<uint8_t>& data,
                      std::chrono::milliseconds timeout,
                      async_request_callback callback) const {
-    state_->async_request(data,
-                          timeout,
-                          callback);
+    return state_->async_request(data,
+                                 timeout,
+                                 std::move(callback));
   }
 };
 

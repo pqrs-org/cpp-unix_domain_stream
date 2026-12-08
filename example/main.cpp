@@ -25,106 +25,112 @@ public:
         client_(std::make_unique<pqrs::unix_domain_stream::client>(dispatcher.get(),
                                                                    server_socket_file_path,
                                                                    client_options)) {
-    server_->bound.connect([this] {
-      std::cout << "server bound" << std::endl;
-      client_->async_start();
-    });
-    server_->bind_failed.connect([](auto&& error_code) {
-      std::cout << "server bind_failed:" << error_code.message() << std::endl;
-    });
-    server_->closed.connect([] {
-      std::cout << "server closed" << std::endl;
-    });
-    server_->peer_connected.connect([](auto peer_id, auto&& credentials) {
-      std::cout << "server peer_connected peer_id:" << peer_id << std::endl;
-      example_app::output_peer_credentials(credentials);
-    });
-    server_->peer_closed.connect([](auto peer_id) {
-      std::cout << "server peer_closed peer_id:" << peer_id << std::endl;
-    });
-    server_->peer_error_occurred.connect([](auto peer_id, auto&& error_code) {
-      std::cout << "server peer_error_occurred peer_id:" << peer_id << " " << error_code.message() << std::endl;
-    });
-    server_->received.connect([this](auto peer_id, auto&& buffer) {
-      std::cout << "server received peer_id:" << peer_id << " size:" << buffer->size() << std::endl;
-      output_received_data(buffer);
+    server_subscription_ = server_->connect({
+        .bound = [this] {
+          std::cout << "server bound" << std::endl;
+          client_->async_start();
+        },
+        .bind_failed = [](auto&& error_code) {
+          std::cout << "server bind_failed:" << error_code.message() << std::endl;
+        },
+        .closed = [] {
+          std::cout << "server closed" << std::endl;
+        },
+        .peer_connected = [](auto peer_id, auto&& credentials) {
+          std::cout << "server peer_connected peer_id:" << peer_id << std::endl;
+          example_app::output_peer_credentials(credentials);
+        },
+        .peer_closed = [](auto peer_id) {
+          std::cout << "server peer_closed peer_id:" << peer_id << std::endl;
+        },
+        .peer_error_occurred = [](auto peer_id, auto&& error_code) {
+          std::cout << "server peer_error_occurred peer_id:" << peer_id << " " << error_code.message() << std::endl;
+        },
+        .received = [this](auto peer_id, auto&& buffer) {
+          std::cout << "server received peer_id:" << peer_id << " size:" << buffer->size() << std::endl;
+          output_received_data(*buffer);
 
-      server_->async_send(peer_id, *buffer);
-    });
-    server_->request_received.connect([this](auto peer_id, auto request_id, auto&& buffer) {
-      std::cout << "server request_received peer_id:" << peer_id << " request_id:" << request_id << " size:" << buffer->size() << std::endl;
-      output_received_data(buffer);
+          server_->async_send(peer_id, *buffer);
+        },
+        .request_received = [this](auto peer_id, auto request_id, auto&& buffer) {
+          std::cout << "server request_received peer_id:" << peer_id << " request_id:" << request_id << " size:" << buffer->size() << std::endl;
+          output_received_data(*buffer);
 
-      auto response = make_buffer("response for ");
-      response.insert(std::end(response), std::begin(*buffer), std::end(*buffer));
-      server_->async_respond(peer_id, request_id, response);
+          auto response = make_buffer("response for ");
+          response.insert(std::end(response), std::begin(*buffer), std::end(*buffer));
+          server_->async_respond(peer_id, request_id, response);
+        },
     });
 
-    client_->connected.connect([this](auto&& credentials) {
-      std::cout << "client connected" << std::endl;
-      output_peer_credentials(credentials);
+    client_subscription_ = client_->connect({
+        .connected = [this](auto&& credentials) {
+          std::cout << "client connected" << std::endl;
+          output_peer_credentials(credentials);
 
-      if (initial_messages_sent_.exchange(true)) {
-        return;
-      }
+          if (initial_messages_sent_.exchange(true)) {
+            return;
+          }
 
-      {
-        std::vector<uint8_t> buffer;
-        buffer.push_back('1');
-        client_->async_send(buffer);
-      }
-      {
-        std::vector<uint8_t> buffer;
-        buffer.push_back('1');
-        buffer.push_back('2');
-        client_->async_send(buffer);
-      }
-      {
-        std::vector<uint8_t> buffer(30 * 1024, '3');
-        client_->async_send(buffer);
-      }
-      {
-        client_->async_send(make_buffer("Type control-c to quit."));
-      }
-      {
-        client_->async_request(make_buffer("request 1"),
-                               [](const auto& error_code, auto response) {
-                                 example_app::output_async_request_result("client async_request 1", error_code, response);
-                               });
-        client_->async_request(make_buffer("request 2"),
-                               [](const auto& error_code, auto response) {
-                                 example_app::output_async_request_result("client async_request 2", error_code, response);
-                               });
-      }
-    });
-    client_->connect_failed.connect([](auto&& error_code) {
-      std::cout << "client connect_failed:" << error_code.message() << std::endl;
-    });
-    client_->peer_verification_failed.connect([](auto&& credentials) {
-      std::cout << "client peer_verification_failed" << std::endl;
-      example_app::output_peer_credentials(credentials);
-    });
-    client_->closed.connect([] {
-      std::cout << "client closed" << std::endl;
-    });
-    client_->error_occurred.connect([](auto&& error_code) {
-      std::cout << "client error_occurred:" << error_code.message() << std::endl;
-    });
-    client_->received.connect([](auto&& buffer) {
-      std::cout << "client received size:" << buffer->size() << std::endl;
-      example_app::output_received_data(buffer);
-    });
-    client_->request_received.connect([this](auto request_id, auto&& buffer) {
-      std::cout << "client request_received request_id:" << request_id << " size:" << buffer->size() << std::endl;
-      output_received_data(buffer);
+          {
+            std::vector<uint8_t> buffer;
+            buffer.push_back('1');
+            client_->async_send(buffer);
+          }
+          {
+            std::vector<uint8_t> buffer;
+            buffer.push_back('1');
+            buffer.push_back('2');
+            client_->async_send(buffer);
+          }
+          {
+            std::vector<uint8_t> buffer(30 * 1024, '3');
+            client_->async_send(buffer);
+          }
+          {
+            client_->async_send(make_buffer("Type control-c to quit."));
+          }
+          {
+            client_->async_request(make_buffer("request 1"),
+                                   [](const auto& error_code, auto response) {
+                                     example_app::output_async_request_result("client async_request 1", error_code, response);
+                                   });
+            client_->async_request(make_buffer("request 2"),
+                                   [](const auto& error_code, auto response) {
+                                     example_app::output_async_request_result("client async_request 2", error_code, response);
+                                   });
+          }
+        },
+        .peer_verification_failed = [](auto&& credentials) {
+          std::cout << "client peer_verification_failed" << std::endl;
+          example_app::output_peer_credentials(credentials);
+        },
+        .connect_failed = [](auto&& error_code) {
+          std::cout << "client connect_failed:" << error_code.message() << std::endl;
+        },
+        .closed = [] {
+          std::cout << "client closed" << std::endl;
+        },
+        .error_occurred = [](auto&& error_code) {
+          std::cout << "client error_occurred:" << error_code.message() << std::endl;
+        },
+        .received = [](auto&& buffer) {
+          std::cout << "client received size:" << buffer->size() << std::endl;
+          example_app::output_received_data(*buffer);
+        },
+        .request_received = [this](auto request_id, auto&& buffer) {
+          std::cout << "client request_received request_id:" << request_id << " size:" << buffer->size() << std::endl;
+          output_received_data(*buffer);
 
-      auto response = make_buffer("response for ");
-      response.insert(std::end(response), std::begin(*buffer), std::end(*buffer));
-      client_->async_respond(request_id, response);
+          auto response = make_buffer("response for ");
+          response.insert(std::end(response), std::begin(*buffer), std::end(*buffer));
+          client_->async_respond(request_id, response);
+        },
     });
   }
 
   ~example_app() {
+    server_subscription_.reset();
+    client_subscription_.reset();
     server_ = nullptr;
     client_ = nullptr;
   }
@@ -134,15 +140,15 @@ public:
   }
 
 private:
-  static void output_received_data(pqrs::not_null_shared_ptr_t<std::vector<uint8_t>> buffer) {
-    if (!buffer->empty()) {
+  static void output_received_data(const std::vector<uint8_t>& buffer) {
+    if (!buffer.empty()) {
       std::cout << "buffer: `";
       int count = 0;
-      for (const auto& c : *buffer) {
+      for (const auto& c : buffer) {
         std::cout << c;
         ++count;
         if (count > 40) {
-          std::cout << "... (" << buffer->size() << "bytes)";
+          std::cout << "... (" << buffer.size() << "bytes)";
           break;
         }
       }
@@ -170,12 +176,14 @@ private:
     }
 
     std::cout << label << " response size:" << response->size() << std::endl;
-    output_received_data(response);
+    output_received_data(*response);
   }
 
   std::unique_ptr<pqrs::unix_domain_stream::server> server_;
   std::unique_ptr<pqrs::unix_domain_stream::client> client_;
   std::atomic_bool initial_messages_sent_ = false;
+  pqrs::signal_slot::scoped_connection server_subscription_;
+  pqrs::signal_slot::scoped_connection client_subscription_;
 };
 } // namespace
 

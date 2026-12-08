@@ -13,6 +13,7 @@
 #include <atomic>
 #include <deque>
 #include <functional>
+#include <limits>
 #include <pqrs/dispatcher.hpp>
 #include <pqrs/gsl.hpp>
 
@@ -29,8 +30,10 @@ public:
     std::function<void()> ready{};
     std::function<void(not_null_shared_ptr_t<const std::vector<uint8_t>>)> received{};
     std::function<void(uint64_t, not_null_shared_ptr_t<const std::vector<uint8_t>>)> request_received{};
+    // These internal callbacks run on the socket executor to settle I/O deadlines.
     std::function<void(uint64_t, not_null_shared_ptr_t<std::vector<uint8_t>>)> response_received{};
     std::function<void()> health_check_response_received{};
+    std::function<void(const asio::error_code&)> transport_closed{};
     std::function<void(const asio::error_code&)> error_occurred{};
     std::function<void()> closed{};
   };
@@ -88,28 +91,44 @@ public:
   }
 
   // Called on the socket executor by the client or server.
+  [[nodiscard]] bool is_open() const noexcept {
+    return socket_.is_open();
+  }
+
+  // Called on the socket executor by the client or server.
   void send(const std::vector<uint8_t>& data) {
-    push_frame(protocol::make_user_data_frame(data));
+    push_frame([&] {
+      return protocol::make_user_data_frame(data);
+    },
+               data.size());
   }
 
   void send_request(uint64_t request_id,
                     const std::vector<uint8_t>& data) {
-    push_frame(protocol::make_request_frame(request_id, data));
+    push_frame([&] {
+      return protocol::make_request_frame(request_id, data);
+    },
+               data.size(), request_body_prefix_size);
   }
 
   void send_response(uint64_t request_id,
                      const std::vector<uint8_t>& data) {
-    push_frame(protocol::make_response_frame(request_id, data));
+    push_frame([&] {
+      return protocol::make_response_frame(request_id, data);
+    },
+               data.size(), request_body_prefix_size);
   }
 
   void async_send_health_check() {
     asio::post(socket_.get_executor(), [self = shared_from_this()] {
-      self->push_frame(protocol::make_health_check_frame());
+      self->push_frame(protocol::make_health_check_frame);
     });
   }
 
 private:
   friend class peer_test_access;
+
+  static constexpr size_t request_body_prefix_size = protocol::type_size + protocol::request_id_size;
 
   handler_signal<handlers,
                  &handlers::ready,
@@ -117,6 +136,7 @@ private:
                  &handlers::request_received,
                  &handlers::response_received,
                  &handlers::health_check_response_received,
+                 &handlers::transport_closed,
                  &handlers::error_occurred,
                  &handlers::closed>
       notifications_;
@@ -129,8 +149,10 @@ private:
     heartbeat_timer_.async_wait([self = shared_from_this()](const auto& error_code) {
       if (!error_code &&
           self->socket_.is_open()) {
-        self->push_frame(protocol::make_heartbeat_frame());
-        self->start_heartbeat_timer();
+        self->push_frame(protocol::make_heartbeat_frame);
+        if (self->socket_.is_open()) {
+          self->start_heartbeat_timer();
+        }
       }
     });
   }
@@ -176,6 +198,9 @@ private:
         asio::buffer(read_header_),
         [self = shared_from_this()](auto&& error_code,
                                     auto bytes_transferred) {
+          if (!self->socket_.is_open()) {
+            return;
+          }
           self->read_deadline_.cancel();
 
           if (error_code) {
@@ -194,9 +219,10 @@ private:
             return;
           }
 
-          auto body_size = protocol::decode_uint32(self->read_header_);
+          const auto body_size = protocol::decode_uint32(self->read_header_);
+          const auto max_payload_size = self->options_.common_parameters.max_message_size;
           if (body_size < protocol::type_size ||
-              body_size > self->options_.common_parameters.max_message_size + protocol::type_size + protocol::request_id_size) {
+              (body_size > request_body_prefix_size && body_size - request_body_prefix_size > max_payload_size)) {
             self->handle_error(asio::error::message_size);
             return;
           }
@@ -215,6 +241,9 @@ private:
         asio::buffer(read_body_),
         [self = shared_from_this()](auto&& error_code,
                                     auto bytes_transferred) {
+          if (!self->socket_.is_open()) {
+            return;
+          }
           self->read_deadline_.cancel();
 
           if (error_code) {
@@ -237,7 +266,7 @@ private:
             case protocol::message_type::user_data: {
               self->ensure_ready();
 
-              if (self->read_body_.size() > self->options_.common_parameters.max_message_size + protocol::type_size) {
+              if (self->read_body_.size() - protocol::type_size > self->options_.common_parameters.max_message_size) {
                 self->handle_error(asio::error::message_size);
                 return;
               }
@@ -254,15 +283,15 @@ private:
             case protocol::message_type::response: {
               self->ensure_ready();
 
-              if (self->read_body_.size() < protocol::type_size + protocol::request_id_size ||
-                  self->read_body_.size() > self->options_.common_parameters.max_message_size + protocol::type_size + protocol::request_id_size) {
+              if (self->read_body_.size() < request_body_prefix_size ||
+                  self->read_body_.size() - request_body_prefix_size > self->options_.common_parameters.max_message_size) {
                 self->handle_error(asio::error::message_size);
                 return;
               }
 
               auto request_id = protocol::decode_uint64(self->read_body_,
                                                         protocol::type_size);
-              auto begin = std::begin(self->read_body_) + protocol::type_size + protocol::request_id_size;
+              auto begin = std::begin(self->read_body_) + request_body_prefix_size;
               auto end = std::end(self->read_body_);
 
               if (type == protocol::message_type::request) {
@@ -273,10 +302,7 @@ private:
                 });
               } else {
                 not_null_shared_ptr_t<std::vector<uint8_t>> v(std::make_shared<std::vector<uint8_t>>(begin, end));
-                self->enqueue_to_dispatcher([p = self.get(), request_id, v] {
-                  p->notifications_.emit(&handlers::response_received, request_id,
-                                         v);
-                });
+                self->notifications_.emit(&handlers::response_received, request_id, v);
               }
               break;
             }
@@ -286,14 +312,12 @@ private:
                 self->handle_error(asio::error::operation_not_supported);
               } else {
                 self->close_after_write_ = true;
-                self->push_frame(protocol::make_health_check_response_frame());
+                self->push_frame(protocol::make_health_check_response_frame);
               }
               return;
 
             case protocol::message_type::health_check_response:
-              self->enqueue_to_dispatcher([p = self.get()] {
-                p->notifications_.emit(&handlers::health_check_response_received);
-              });
+              self->notifications_.emit(&handlers::health_check_response_received);
               break;
 
             default:
@@ -313,57 +337,28 @@ private:
   }
 
   // This method is executed in `io_ctx_thread_`.
-  void push_frame(std::vector<uint8_t> frame) {
+  template <typename MakeFrame>
+  void push_frame(MakeFrame make_frame, size_t payload_size = 0, size_t body_prefix_size = protocol::type_size) {
     if (!socket_.is_open()) {
       return;
     }
 
-    if (!valid_outgoing_frame(frame) ||
+    // The length field covers the body. Check before encoding or copying the payload.
+    constexpr auto max_body_size = std::min<size_t>(std::numeric_limits<uint32_t>::max(),
+                                                    std::numeric_limits<size_t>::max() - protocol::header_size);
+    if (payload_size > options_.common_parameters.max_message_size ||
+        payload_size > max_body_size - body_prefix_size ||
         write_queue_.size() >= options_.common_parameters.max_send_queue_size) {
       handle_error(asio::error::no_buffer_space);
       return;
     }
 
     auto was_empty = write_queue_.empty();
-    write_queue_.push_back(std::move(frame));
+    write_queue_.push_back(make_frame());
 
     if (was_empty) {
       write();
     }
-  }
-
-  // This method is executed in `io_ctx_thread_`.
-  [[nodiscard]] bool valid_outgoing_frame(const std::vector<uint8_t>& frame) const {
-    if (frame.size() < protocol::header_size + protocol::type_size) {
-      return false;
-    }
-
-    std::array<uint8_t, protocol::header_size> header;
-    std::copy_n(std::begin(frame),
-                protocol::header_size,
-                std::begin(header));
-
-    auto body_size = protocol::decode_uint32(header);
-    if (frame.size() != protocol::header_size + body_size ||
-        body_size < protocol::type_size) {
-      return false;
-    }
-
-    auto type = static_cast<protocol::message_type>(frame[protocol::header_size]);
-    switch (type) {
-      case protocol::message_type::request:
-      case protocol::message_type::response:
-        return body_size >= protocol::type_size + protocol::request_id_size &&
-               body_size <= options_.common_parameters.max_message_size + protocol::type_size + protocol::request_id_size;
-
-      case protocol::message_type::heartbeat:
-      case protocol::message_type::user_data:
-      case protocol::message_type::health_check:
-      case protocol::message_type::health_check_response:
-        return body_size <= options_.common_parameters.max_message_size + protocol::type_size;
-    }
-
-    return false;
   }
 
   // This method is executed in `io_ctx_thread_`.
@@ -403,7 +398,7 @@ private:
 
   // This method is executed in `io_ctx_thread_`.
   void handle_error(const asio::error_code& error_code) {
-    if (error_code == asio::error::operation_aborted) {
+    if (!socket_.is_open() || error_code == asio::error::operation_aborted) {
       return;
     }
 
@@ -411,11 +406,11 @@ private:
       notifications_.emit(&handlers::error_occurred, error_code);
     });
 
-    close();
+    close(error_code);
   }
 
   // This method is executed in `io_ctx_thread_`.
-  void close() {
+  void close(const asio::error_code& request_error = asio::error::connection_reset) {
     const auto socket_was_open = socket_.is_open();
 
     // Cancel the timers even if the socket has already been closed.
@@ -425,6 +420,7 @@ private:
     close_socket();
 
     if (socket_was_open) {
+      notifications_.emit(&handlers::transport_closed, request_error);
       enqueue_to_dispatcher([this] {
         notifications_.emit(&handlers::closed);
       });

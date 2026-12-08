@@ -5,9 +5,12 @@
 // (See https://www.boost.org/LICENSE_1_0.txt)
 
 #include <asio.hpp>
+#include <cerrno>
 #include <filesystem>
+#include <sys/stat.h>
 #include <system_error>
 #include <thread>
+#include <unistd.h>
 #include <unordered_map>
 
 namespace pqrs::unix_domain_stream::impl {
@@ -34,9 +37,25 @@ private:
 
   // These ownership operations use the path resolved at bind time. Do not
   // resolve it again: the original path's symlinks may have changed.
-  static void set_socket_file_path_owner(const std::filesystem::path& resolved_socket_file_path,
-                                         const server_state* owner) {
-    get_instance().socket_file_path_owners_[resolved_socket_file_path] = owner;
+  struct socket_file_owner final {
+    const server_state* server;
+    dev_t device;
+    ino_t inode;
+  };
+
+  [[nodiscard]] static std::error_code set_socket_file_path_owner(
+      const std::filesystem::path& resolved_socket_file_path,
+      const server_state* owner) {
+    struct stat status{};
+    if (::lstat(resolved_socket_file_path.c_str(), &status) != 0) {
+      return {errno, std::generic_category()};
+    }
+    if (!S_ISSOCK(status.st_mode)) {
+      return asio::error::address_in_use;
+    }
+    get_instance().socket_file_path_owners_[resolved_socket_file_path] = {
+        owner, status.st_dev, status.st_ino};
+    return {};
   }
 
   [[nodiscard]] static std::error_code remove_socket_file_path(const std::filesystem::path& socket_file_path,
@@ -54,10 +73,17 @@ private:
 
     if (auto it = owners.find(resolved_socket_file_path);
         it != std::end(owners) &&
-        it->second == owner) {
+        it->second.server == owner) {
+      const auto entry = it->second;
       owners.erase(it);
 
-      remove_socket_file(resolved_socket_file_path);
+      struct stat status{};
+      if (::lstat(resolved_socket_file_path.c_str(), &status) == 0 &&
+          S_ISSOCK(status.st_mode) &&
+          status.st_dev == entry.device &&
+          status.st_ino == entry.inode) {
+        ::unlink(resolved_socket_file_path.c_str());
+      }
     }
   }
 
@@ -81,20 +107,16 @@ private:
 
   [[nodiscard]] static std::filesystem::path make_socket_file_path_key(const std::filesystem::path& socket_file_path) {
     std::error_code error_code;
-    auto key = std::filesystem::weakly_canonical(socket_file_path,
-                                                 error_code);
-    if (!error_code) {
-      return key;
+    auto absolute_path = std::filesystem::absolute(socket_file_path, error_code);
+    if (error_code) {
+      return socket_file_path.lexically_normal();
     }
 
-    error_code.clear();
-    key = std::filesystem::absolute(socket_file_path,
-                                    error_code);
-    if (!error_code) {
-      return key.lexically_normal();
+    auto key = std::filesystem::weakly_canonical(absolute_path, error_code);
+    if (error_code) {
+      return absolute_path.lexically_normal();
     }
-
-    return socket_file_path.lexically_normal();
+    return key;
   }
 
   [[nodiscard]] static runtime& get_instance() {
@@ -117,7 +139,7 @@ private:
   std::thread thread_{[this] {
     io_context_.run();
   }};
-  std::unordered_map<std::filesystem::path, const server_state*> socket_file_path_owners_;
+  std::unordered_map<std::filesystem::path, socket_file_owner> socket_file_path_owners_;
 };
 
 } // namespace pqrs::unix_domain_stream::impl

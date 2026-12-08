@@ -32,6 +32,27 @@ namespace pqrs::unix_domain_stream {
 }
 
 namespace impl {
+class client_state;
+}
+
+// A reply target is valid only on the connection that delivered the request.
+class client_request final {
+public:
+  [[nodiscard]] request_id id() const noexcept {
+    return id_;
+  }
+
+private:
+  friend class impl::client_state;
+
+  client_request(request_id id, std::weak_ptr<impl::peer> peer) noexcept
+      : id_(id), peer_(std::move(peer)) {}
+
+  request_id id_;
+  std::weak_ptr<impl::peer> peer_;
+};
+
+namespace impl {
 
 class client_state final : public dispatcher::extra::dispatcher_client,
                            public std::enable_shared_from_this<client_state> {
@@ -47,7 +68,7 @@ public:
     std::function<void()> closed{};
     std::function<void(const asio::error_code&)> error_occurred{};
     std::function<void(not_null_shared_ptr_t<const std::vector<uint8_t>>)> received{};
-    std::function<void(request_id, not_null_shared_ptr_t<const std::vector<uint8_t>>)> request_received{};
+    std::function<void(client_request, not_null_shared_ptr_t<const std::vector<uint8_t>>)> request_received{};
   };
 
   [[nodiscard]] signal_slot::scoped_connection connect(const handlers& callbacks) const {
@@ -140,19 +161,18 @@ public:
         });
   }
 
-  bool async_respond(request_id request_id_value,
+  bool async_respond(const client_request& request,
                      const std::vector<uint8_t>& data) {
     auto weak_self = weak_from_this();
 
     return send_submissions_.post(
         io_ctx_,
         data,
-        [weak_self, request_id_value](const auto& data) {
-          if (auto self = weak_self.lock();
-              self &&
-              self->peer_) {
-            self->peer_->send_response(request_id_value,
-                                       data);
+        [weak_self, request](const auto& data) {
+          auto self = weak_self.lock();
+          auto peer = request.peer_.lock();
+          if (self && peer && self->peer_ == peer) {
+            peer->send_response(request.id(), data);
           }
         });
   }
@@ -412,31 +432,24 @@ private:
 
                   self->notification_scope_.enqueue(
                       notification_token,
-                      [self, request_id, buffer] {
-                        self->notifications_.emit(&handlers::request_received, request_id,
-                                                  buffer);
+                      [self, request = client_request(request_id, weak_p), buffer] {
+                        self->notifications_.emit(&handlers::request_received, request, buffer);
                       });
                 });
           }
         },
         .response_received = [weak_self, weak_p](auto request_id, auto&& buffer) {
-          if (auto self = weak_self.lock();
-              self) {
-            auto weak_self = self->weak_from_this();
-
-            asio::post(
-                self->io_ctx_,
-                [weak_self, weak_p, request_id, buffer] {
-                  auto self = weak_self.lock();
-                  auto p = weak_p.lock();
-                  if (self &&
-                      p &&
-                      self->peer_ == p) {
-                    self->request_manager_.complete(request_id,
-                                                    asio::error_code(),
-                                                    buffer);
-                  }
-                });
+          auto self = weak_self.lock();
+          auto p = weak_p.lock();
+          if (self && p && self->peer_ == p) {
+            self->request_manager_.complete(request_id, asio::error_code(), buffer);
+          }
+        },
+        .transport_closed = [weak_self, weak_p](const auto& error_code) {
+          auto self = weak_self.lock();
+          auto p = weak_p.lock();
+          if (self && p && self->peer_ == p) {
+            self->request_manager_.complete_all(error_code);
           }
         },
         .error_occurred = [weak_self, weak_p, notification_token](auto&& error_code) {
@@ -454,8 +467,6 @@ private:
                       self->peer_ != p) {
                     return;
                   }
-
-                  self->request_manager_.complete_all(error_code);
 
                   self->notification_scope_.enqueue(
                       notification_token,
@@ -481,7 +492,6 @@ private:
                     return;
                   }
 
-                  self->request_manager_.complete_all(asio::error::connection_reset);
                   self->peer_.reset();
 
                   self->notification_scope_.enqueue(
@@ -535,7 +545,7 @@ private:
   void send_request(const std::vector<uint8_t>& data,
                     std::chrono::milliseconds timeout,
                     async_request_callback callback) {
-    if (!peer_) {
+    if (!peer_ || !peer_->is_open()) {
       enqueue_to_dispatcher([callback] {
         callback(asio::error::not_connected,
                  nullptr);
@@ -611,6 +621,7 @@ private:
 
 public:
   using handlers = impl::client_state::handlers;
+  using request = client_request;
 
   // Retain the returned subscription to receive callbacks on the dispatcher.
   [[nodiscard]] signal_slot::scoped_connection connect(const handlers& callbacks) const {
@@ -659,10 +670,10 @@ public:
     return state_->async_send(data);
   }
 
-  bool async_respond(request_id request_id_value,
+  // A queued reply is discarded if its connection is no longer current.
+  bool async_respond(const request& request,
                      const std::vector<uint8_t>& data) const {
-    return state_->async_respond(request_id_value,
-                                 data);
+    return state_->async_respond(request, data);
   }
 
   bool async_request(const std::vector<uint8_t>& data,

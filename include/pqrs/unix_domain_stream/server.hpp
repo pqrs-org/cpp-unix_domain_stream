@@ -92,17 +92,15 @@ public:
     asio::post(
         io_ctx_,
         [shared_self] {
+          if (shared_self->socket_path_health_check_peer_) {
+            shared_self->socket_path_health_check_peer_->stop_notifications();
+          }
           shared_self->close_acceptor();
 
           for (auto& [_, peer] : shared_self->peers_) {
             peer->stop_notifications();
           }
           shared_self->close_all_peers();
-
-          if (shared_self->socket_path_health_check_peer_) {
-            shared_self->socket_path_health_check_peer_->stop_notifications();
-          }
-          shared_self->close_socket_path_health_check_peer();
 
           // Keep state alive through the cancellation handlers queued by the
           // acceptor, sockets, and timers closed above.
@@ -192,7 +190,7 @@ public:
           }
 
           if (auto it = self->peers_.find(id);
-              it != self->peers_.end()) {
+              it != self->peers_.end() && it->second->is_open()) {
             self->send_request(id,
                                it->second,
                                data,
@@ -247,7 +245,6 @@ private:
           if (auto self = weak_self.lock()) {
             self->close_acceptor();
             self->close_all_peers();
-            self->close_socket_path_health_check_peer();
           }
         });
   }
@@ -301,9 +298,12 @@ private:
             return;
           }
 
+          error_code = runtime::set_socket_file_path_owner(resolved_socket_file_path, self.get());
+          if (error_code) {
+            self->handle_bind_failed(error_code, notification_token);
+            return;
+          }
           self->bound_socket_file_path_ = std::move(resolved_socket_file_path);
-          runtime::set_socket_file_path_owner(*self->bound_socket_file_path_,
-                                              self.get());
 
           self->acceptor_->listen(asio::socket_base::max_listen_connections,
                                   error_code);
@@ -345,31 +345,36 @@ private:
     }
 
     acceptor_->async_accept(
-        [self = shared_from_this(), notification_token](auto&& error_code,
-                                                        auto socket) {
-          if (!self->notification_scope_.is_current(notification_token)) {
-            asio::error_code close_error_code;
-            socket.close(close_error_code);
-            return;
-          }
-
-          if (error_code) {
-            if (error_code != asio::error::operation_aborted) {
-              self->close_acceptor();
-
-              self->notification_scope_.enqueue(
-                  notification_token,
-                  [self] {
-                    self->notifications_.emit(&handlers::closed);
-                    self->schedule_bind_retry();
-                  });
-            }
-            return;
-          }
-
-          self->handle_accepted_socket(std::move(socket),
-                                       notification_token);
+        [self = shared_from_this(), notification_token, generation = acceptor_generation_](auto&& error_code, auto socket) {
+          self->handle_accept(error_code, std::move(socket), notification_token, generation);
         });
+  }
+
+  // This method is executed in the shared I/O runtime thread.
+  void handle_accept(const asio::error_code& error_code,
+                     asio::local::stream_protocol::socket socket,
+                     notification_scope::token notification_token,
+                     uint64_t generation) {
+    // A rebind can replace the acceptor without stopping the running session.
+    if (generation != acceptor_generation_ || !notification_scope_.is_current(notification_token)) {
+      return;
+    }
+
+    if (error_code) {
+      if (error_code != asio::error::operation_aborted) {
+        close_acceptor();
+
+        notification_scope_.enqueue(
+            notification_token,
+            [self = shared_from_this()] {
+              self->notifications_.emit(&handlers::closed);
+              self->schedule_bind_retry();
+            });
+      }
+      return;
+    }
+
+    handle_accepted_socket(std::move(socket), notification_token);
   }
 
   // This method is executed in the shared I/O runtime thread.
@@ -439,42 +444,22 @@ private:
           }
         },
         .response_received = [weak_self, id, weak_p](auto request_id, auto&& buffer) {
-          if (auto self = weak_self.lock();
-              self) {
-            auto weak_self = self->weak_from_this();
-
-            asio::post(
-                self->io_ctx_,
-                [weak_self, id, weak_p, request_id, buffer] {
-                  auto self = weak_self.lock();
-                  auto p = weak_p.lock();
-                  if (!self ||
-                      !p) {
-                    return;
-                  }
-
-                  if (auto it = self->peers_.find(id);
-                      it != self->peers_.end() &&
-                      it->second.get() == p) {
-                    self->request_manager_.complete(id,
-                                                    request_id,
-                                                    asio::error_code(),
-                                                    buffer);
-                  }
-                });
+          auto self = weak_self.lock();
+          auto p = weak_p.lock();
+          if (self && p) {
+            if (auto it = self->peers_.find(id);
+                it != self->peers_.end() && it->second.get() == p) {
+              self->request_manager_.complete(id, request_id, asio::error_code(), buffer);
+            }
+          }
+        },
+        .transport_closed = [weak_self, id](const auto& error_code) {
+          if (auto self = weak_self.lock()) {
+            self->request_manager_.complete_peer(id, error_code);
           }
         },
         .error_occurred = [weak_self, id](auto&& error_code) {
           if (auto self = weak_self.lock()) {
-            asio::post(
-                self->io_ctx_,
-                [weak_self, id, error_code] {
-                  if (auto self = weak_self.lock()) {
-                    self->request_manager_.complete_peer(id,
-                                                         error_code);
-                  }
-                });
-
             self->enqueue_to_dispatcher([weak_self, id, error_code] {
               if (auto self = weak_self.lock();
                   self &&
@@ -491,8 +476,6 @@ private:
                 self->io_ctx_,
                 [weak_self, id] {
                   if (auto self = weak_self.lock()) {
-                    self->request_manager_.complete_peer(id,
-                                                         asio::error::connection_reset);
                     self->peers_.erase(id);
                   }
                 });
@@ -512,8 +495,11 @@ private:
 
   // This method is executed in the shared I/O runtime thread.
   void close_acceptor() {
+    close_socket_path_health_check_peer();
+
     asio::error_code error_code;
     if (acceptor_) {
+      ++acceptor_generation_;
       acceptor_->cancel(error_code);
       acceptor_->close(error_code);
       acceptor_.reset();
@@ -628,15 +614,8 @@ private:
                 p->set_handlers({
                     .health_check_response_received = [weak_self, timeout, notification_token] {
                       if (auto self = weak_self.lock();
-                          self && self->notification_scope_.is_current(notification_token)) {
-                        asio::post(
-                            self->io_ctx_,
-                            [weak_self, timeout, notification_token] {
-                              if (auto self = weak_self.lock();
-                                  self && self->is_current_socket_path_health_check(notification_token, timeout)) {
-                                self->close_socket_path_health_check_peer();
-                              }
-                            });
+                          self && self->is_current_socket_path_health_check(notification_token, timeout)) {
+                        self->close_socket_path_health_check_peer();
                       }
                     },
                     .error_occurred = [weak_self, timeout, notification_token](auto&& error_code) {
@@ -688,8 +667,6 @@ private:
     if (!is_current_socket_path_health_check(notification_token, timeout)) {
       return;
     }
-
-    close_socket_path_health_check_peer();
 
     close_acceptor();
 
@@ -783,6 +760,7 @@ private:
   request_manager request_manager_{io_ctx_,
                                    *this};
   std::unique_ptr<asio::local::stream_protocol::acceptor> acceptor_;
+  uint64_t acceptor_generation_{0};
   // Remember the absolute path resolved when the socket file was created.
   // If a symlink in an intermediate directory changes while the server is
   // running, resolving socket_file_path_ again may produce a different path.

@@ -117,13 +117,13 @@ public:
           std::cout << "client received size:" << buffer->size() << std::endl;
           example_app::output_received_data(*buffer);
         },
-        .request_received = [this](auto request_id, auto&& buffer) {
-          std::cout << "client request_received request_id:" << request_id << " size:" << buffer->size() << std::endl;
+        .request_received = [this](auto request, auto&& buffer) {
+          std::cout << "client request_received request_id:" << request.id() << " size:" << buffer->size() << std::endl;
           output_received_data(*buffer);
 
           auto response = make_buffer("response for ");
           response.insert(std::end(response), std::begin(*buffer), std::end(*buffer));
-          client_->async_respond(request_id, response);
+          client_->async_respond(request, response);
         },
     });
   }

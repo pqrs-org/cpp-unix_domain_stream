@@ -23,13 +23,11 @@ namespace impl {
 
 struct common_options {
   struct parameters final {
-    // Soft limit for one application message payload.
-    // This prevents excessive memory use when sending or receiving unexpectedly large frames.
+    // Maximum application payload size in bytes. Oversized outgoing submissions return false.
     size_t max_message_size{32 * 1024};
 
     // Maximum number of unsent frames kept in the per-peer write queue.
-    // This limits memory growth when the peer is slow or the caller sends faster
-    // than the socket can write.
+    // Saturation closes the connection with asio::error::no_buffer_space.
     size_t max_send_queue_size{1024};
 
     // Interval used to send heartbeat frames to the peer.
@@ -48,6 +46,8 @@ struct common_options {
     // Whether request failures such as timeout should invalidate the current
     // connection. This is useful for request/response protocols where a failed
     // request means the stream state is no longer trustworthy.
+    // When disabled, timed-out requests still in the peer's write queue are
+    // removed. A frame already being written may finish to preserve framing.
     bool invalidate_connection_on_request_error{true};
 
     // Per client or server, limit the send, response and request payloads
@@ -55,6 +55,16 @@ struct common_options {
     // A zero count rejects all submissions; a zero byte limit allows empty payloads.
     size_t max_pending_send_count{4096};
     size_t max_pending_send_bytes{64 * 1024 * 1024};
+
+    // Per connection, limit outgoing requests awaiting completion.
+    // At capacity, new requests complete with asio::error::try_again and the
+    // connection stays open. A zero limit rejects every request at this stage.
+    size_t max_pending_request_count{128};
+
+    // Per connection, bound received messages, requests, and matched replies waiting for dispatch.
+    // Saturation closes the connection with asio::error::no_buffer_space.
+    // A queue slot is released after delivery to the dispatcher callback finishes.
+    size_t max_pending_receive_count{1024};
   };
 
   common_options() = default;

@@ -3,10 +3,11 @@
 #include <filesystem>
 #include <iostream>
 #include <pqrs/unix_domain_stream.hpp>
+#include <pthread.h>
+#include <string_view>
+#include <system_error>
 
 namespace {
-auto global_wait = pqrs::make_thread_wait();
-
 class example_app final {
 public:
   example_app(pqrs::not_null_shared_ptr_t<pqrs::dispatcher::dispatcher> dispatcher,
@@ -50,7 +51,7 @@ public:
           std::cout << "server received peer_id:" << peer_id << " size:" << buffer->size() << std::endl;
           output_received_data(*buffer);
 
-          server_->async_send(peer_id, *buffer);
+          report_submission("server async_send", server_->async_send(peer_id, *buffer));
         },
         .request_received = [this](auto peer_id, auto request_id, auto&& buffer) {
           std::cout << "server request_received peer_id:" << peer_id << " request_id:" << request_id << " size:" << buffer->size() << std::endl;
@@ -58,7 +59,7 @@ public:
 
           auto response = make_buffer("response for ");
           response.insert(std::end(response), std::begin(*buffer), std::end(*buffer));
-          server_->async_respond(peer_id, request_id, response);
+          report_submission("server async_respond", server_->async_respond(peer_id, request_id, response));
         },
     });
 
@@ -74,30 +75,32 @@ public:
           {
             std::vector<uint8_t> buffer;
             buffer.push_back('1');
-            client_->async_send(buffer);
+            report_submission("client async_send", client_->async_send(buffer));
           }
           {
             std::vector<uint8_t> buffer;
             buffer.push_back('1');
             buffer.push_back('2');
-            client_->async_send(buffer);
+            report_submission("client async_send", client_->async_send(buffer));
           }
           {
             std::vector<uint8_t> buffer(30 * 1024, '3');
-            client_->async_send(buffer);
+            report_submission("client async_send", client_->async_send(buffer));
           }
           {
-            client_->async_send(make_buffer("Type control-c to quit."));
+            report_submission("client async_send", client_->async_send(make_buffer("Type control-c to quit.")));
           }
           {
-            client_->async_request(make_buffer("request 1"),
-                                   [](const auto& error_code, auto response) {
-                                     example_app::output_async_request_result("client async_request 1", error_code, response);
-                                   });
-            client_->async_request(make_buffer("request 2"),
-                                   [](const auto& error_code, auto response) {
-                                     example_app::output_async_request_result("client async_request 2", error_code, response);
-                                   });
+            report_submission("client async_request 1",
+                              client_->async_request(make_buffer("request 1"),
+                                                     [](const auto& error_code, auto response) {
+                                                       output_async_request_result("client async_request 1", error_code, response);
+                                                     }));
+            report_submission("client async_request 2",
+                              client_->async_request(make_buffer("request 2"),
+                                                     [](const auto& error_code, auto response) {
+                                                       output_async_request_result("client async_request 2", error_code, response);
+                                                     }));
           }
         },
         .peer_verification_failed = [](auto&& credentials) {
@@ -123,7 +126,7 @@ public:
 
           auto response = make_buffer("response for ");
           response.insert(std::end(response), std::begin(*buffer), std::end(*buffer));
-          client_->async_respond(request, response);
+          report_submission("client async_respond", client_->async_respond(request, response));
         },
     });
   }
@@ -140,6 +143,12 @@ public:
   }
 
 private:
+  static void report_submission(std::string_view operation, bool accepted) {
+    if (!accepted) {
+      std::cerr << operation << " rejected by the local send limits" << std::endl;
+    }
+  }
+
   static void output_received_data(const std::vector<uint8_t>& buffer) {
     if (!buffer.empty()) {
       std::cout << "buffer: `";
@@ -188,9 +197,14 @@ private:
 } // namespace
 
 int main() {
-  std::signal(SIGINT, [](int) {
-    global_wait->notify();
-  });
+  // Block SIGINT before creating worker threads so the main thread can wait for it.
+  sigset_t signals;
+  sigemptyset(&signals);
+  sigaddset(&signals, SIGINT);
+  if (const auto error = pthread_sigmask(SIG_BLOCK, &signals, nullptr); error != 0) {
+    std::cerr << "Could not block SIGINT: " << std::error_code(error, std::generic_category()).message() << std::endl;
+    return 1;
+  }
 
   auto time_source = std::make_shared<pqrs::dispatcher::hardware_time_source>();
   auto dispatcher = std::make_shared<pqrs::dispatcher::dispatcher>(time_source);
@@ -219,16 +233,18 @@ int main() {
                                            client_options);
   app->async_start();
 
-  // ============================================================
-
-  global_wait->wait_notice();
-
-  // ============================================================
+  int received_signal;
+  const auto wait_error = sigwait(&signals, &received_signal);
 
   app = nullptr;
 
   dispatcher->terminate();
   dispatcher = nullptr;
+
+  if (wait_error != 0) {
+    std::cerr << "Could not wait for SIGINT: " << std::error_code(wait_error, std::generic_category()).message() << std::endl;
+    return 1;
+  }
 
   std::cout << "finished" << std::endl;
 

@@ -5,13 +5,14 @@
 // (See https://www.boost.org/LICENSE_1_0.txt)
 
 #include "../types.hpp"
-#include <asio.hpp>
+#include "asio_helper.hpp"
 #include <chrono>
 #include <functional>
 #include <memory>
 #include <optional>
 #include <pqrs/dispatcher.hpp>
 #include <pqrs/gsl.hpp>
+#include <span>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -23,121 +24,146 @@ public:
   request_manager(const request_manager&) = delete;
 
   request_manager(asio::io_context& io_ctx,
-                  dispatcher::extra::dispatcher_client& dispatcher_client)
+                  dispatcher::extra::dispatcher_client& dispatcher_client,
+                  size_t max_pending_count)
       : io_ctx_(io_ctx),
-        dispatcher_client_(dispatcher_client) {
+        dispatcher_client_(dispatcher_client),
+        max_pending_count_(max_pending_count) {
   }
 
-  // Register a pending request and return the request_id to put into the frame.
-  // The callback is always delivered on the dispatcher thread.
-  request_id add(std::optional<peer_id> peer_id_value,
-                 std::chrono::milliseconds timeout,
-                 async_request_callback request_callback,
-                 std::function<void()> timeout_callback = nullptr) {
+  // Return the request ID to send, or complete with try_again at capacity.
+  std::optional<request_id> add(std::optional<peer_id> peer_id_value,
+                                asio::steady_timer::time_point deadline,
+                                async_request_callback request_callback,
+                                std::function<void()> timeout_callback = nullptr) {
+    auto existing = pending_requests_.find(peer_id_value);
+    if (max_pending_count_ == 0 ||
+        (existing != pending_requests_.end() && existing->second.size() >= max_pending_count_)) {
+      deliver(std::move(request_callback), asio::error::try_again, nullptr);
+      return std::nullopt;
+    }
+
     auto id = ++next_request_id_;
     not_null_shared_ptr_t<asio::steady_timer> timer(std::make_shared<asio::steady_timer>(io_ctx_));
-    timer->expires_after(timeout);
-    timer->async_wait([this, id, timeout_callback](const auto& error_code) {
-      // An expired timer may already be queued when completion cancels it.
-      // Only a request that is still pending may trigger timeout side effects.
-      if (!error_code && pending_requests_.contains(id)) {
-        complete(id,
-                 asio::error::timed_out,
-                 nullptr);
-
-        if (timeout_callback) {
-          timeout_callback();
-        }
+    timer->expires_at(deadline);
+    timer->async_wait([this, peer_id_value, id, timeout_callback = std::move(timeout_callback)](const auto& error_code) {
+      // A successful timer completion may already be queued before cancellation.
+      if (!error_code && complete_for_peer(peer_id_value, id, asio::error::timed_out, nullptr) && timeout_callback) {
+        timeout_callback();
       }
     });
 
-    pending_requests_.emplace(id,
-                              pending_request{
-                                  .peer_id_value = peer_id_value,
-                                  .callback = request_callback,
-                                  .timer = timer,
-                              });
-
+    pending_requests_[peer_id_value].emplace(id, pending_request{
+                                                     .callback = std::move(request_callback),
+                                                     .timer = timer,
+                                                 });
     return id;
   }
 
-  // Complete one pending request by request_id. Use this for single-peer owners
-  // such as client, where request_id alone identifies the active peer.
   void complete(request_id id,
                 const asio::error_code& error_code,
                 std::shared_ptr<std::vector<uint8_t>> data) {
-    if (auto node = pending_requests_.extract(id);
-        !node.empty()) {
-      complete_request(std::move(node.mapped()), error_code, std::move(data));
-    }
+    complete_for_peer(std::nullopt, id, error_code, std::move(data));
   }
 
-  // Complete one pending request only if it belongs to the given peer. Use this
-  // for multi-peer owners such as server, where request_id values are shared
-  // across peers on the same manager.
   void complete(peer_id peer_id_value,
                 request_id id,
                 const asio::error_code& error_code,
                 std::shared_ptr<std::vector<uint8_t>> data) {
-    if (auto it = pending_requests_.find(id);
-        it == std::end(pending_requests_) ||
-        it->second.peer_id_value != peer_id_value) {
+    complete_for_peer(peer_id_value, id, error_code, std::move(data));
+  }
+
+  template <typename Reserve>
+  void complete_response(std::optional<peer_id> peer_id_value,
+                         request_id id,
+                         std::span<const uint8_t> data,
+                         Reserve reserve) {
+    auto peer = pending_requests_.find(peer_id_value);
+    if (peer == pending_requests_.end() || !peer->second.contains(id)) {
       return;
     }
 
-    complete(id,
-             error_code,
-             data);
-  }
-
-  // Complete all pending requests associated with one peer, typically when that
-  // peer closes or reports an error.
-  void complete_peer(peer_id id,
-                     const asio::error_code& error_code) {
-    for (auto it = std::begin(pending_requests_);
-         it != std::end(pending_requests_);) {
-      if (it->second.peer_id_value == id) {
-        auto node = pending_requests_.extract(it++);
-        complete_request(std::move(node.mapped()), error_code, nullptr);
-      } else {
-        ++it;
-      }
+    // A failed reservation closes the peer and completes its pending requests.
+    // The borrowed response bytes are only usable after a successful reservation.
+    if (auto reservation = reserve()) {
+      complete_for_peer(peer_id_value, id, {},
+                        std::make_shared<std::vector<uint8_t>>(data.begin(), data.end()),
+                        std::move(reservation));
     }
   }
 
-  // Complete every pending request, typically when the owner is stopping or
-  // invalidating all active connections.
-  void complete_all(const asio::error_code& error_code) {
-    auto pending_requests = std::exchange(pending_requests_,
-                                          {});
+  void complete_peer(peer_id id, const asio::error_code& error_code) {
+    if (auto peer = pending_requests_.extract(id); !peer.empty()) {
+      complete_requests(peer.mapped(), error_code);
+    }
+  }
 
-    for (auto&& [_, request] : pending_requests) {
-      complete_request(std::move(request), error_code, nullptr);
+  void complete_all(const asio::error_code& error_code) {
+    auto pending_requests = std::exchange(pending_requests_, {});
+    for (auto& [_, requests] : pending_requests) {
+      complete_requests(requests, error_code);
     }
   }
 
 private:
   struct pending_request final {
-    std::optional<peer_id> peer_id_value;
     async_request_callback callback;
     not_null_shared_ptr_t<asio::steady_timer> timer;
   };
+  using peer_requests = std::unordered_map<request_id, pending_request>;
 
-  // The request has already been removed from pending_requests_ on the I/O thread.
+  bool complete_for_peer(std::optional<peer_id> peer_id_value,
+                         request_id id,
+                         const asio::error_code& error_code,
+                         std::shared_ptr<std::vector<uint8_t>> data,
+                         std::shared_ptr<const void> reservation = {}) {
+    auto peer = pending_requests_.find(peer_id_value);
+    if (peer == pending_requests_.end()) {
+      return false;
+    }
+
+    auto node = peer->second.extract(id);
+    if (node.empty()) {
+      return false;
+    }
+    if (peer->second.empty()) {
+      pending_requests_.erase(peer);
+    }
+    complete_request(std::move(node.mapped()), error_code, std::move(data), std::move(reservation));
+    return true;
+  }
+
+  void complete_requests(peer_requests& requests, const asio::error_code& error_code) {
+    for (auto& [_, request] : requests) {
+      complete_request(std::move(request), error_code, nullptr);
+    }
+  }
+
   void complete_request(pending_request request,
                         const asio::error_code& error_code,
-                        std::shared_ptr<std::vector<uint8_t>> data) {
+                        std::shared_ptr<std::vector<uint8_t>> data,
+                        std::shared_ptr<const void> reservation = {}) {
     request.timer->cancel();
+    deliver(std::move(request.callback), error_code, std::move(data), std::move(reservation));
+  }
+
+  void deliver(async_request_callback callback,
+               const asio::error_code& error_code,
+               std::shared_ptr<std::vector<uint8_t>> data,
+               std::shared_ptr<const void> reservation = {}) {
     dispatcher_client_.enqueue_to_dispatcher(
-        [request = std::move(request), error_code, data = std::move(data)] {
-          request.callback(error_code, data);
+        [callback = std::move(callback), error_code, data = std::move(data), reservation = std::move(reservation)] {
+          static_cast<void>(reservation);
+          callback(error_code, data);
         });
   }
 
   asio::io_context& io_ctx_;
   dispatcher::extra::dispatcher_client& dispatcher_client_;
+  const size_t max_pending_count_;
   request_id next_request_id_{0};
-  std::unordered_map<request_id, pending_request> pending_requests_;
+  // Nullopt is the client's bucket. Server requests are grouped by peer ID.
+  std::unordered_map<std::optional<peer_id>, peer_requests> pending_requests_;
 };
 
 } // namespace pqrs::unix_domain_stream::impl

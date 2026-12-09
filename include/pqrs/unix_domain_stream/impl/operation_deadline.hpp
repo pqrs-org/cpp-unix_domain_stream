@@ -18,9 +18,9 @@ public:
       : timer_(std::move(executor)) {}
 
   template <typename Handler>
-  void start(asio::steady_timer::duration timeout, Handler on_expired) {
+  void start(std::chrono::milliseconds timeout, Handler on_expired) {
     const auto generation = ++generation_;
-    timer_.expires_after(timeout);
+    asio_helper::expires_after(timer_, timeout);
     timer_.async_wait([this, generation, on_expired = std::move(on_expired)](const auto& error) {
       // Asio cannot cancel a successful completion that is already queued.
       if (!error && generation == generation_) {

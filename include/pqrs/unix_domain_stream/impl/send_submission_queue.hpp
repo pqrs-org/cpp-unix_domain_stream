@@ -47,21 +47,32 @@ public:
   send_submission_queue(size_t max_count, size_t max_bytes)
       : max_count_(max_count), max_bytes_(max_bytes) {}
 
-  template <typename Function>
-  bool post(asio::io_context& io_context, const std::vector<uint8_t>& data, Function function) {
+  template <typename Function, typename OnCongestion>
+  bool post(asio::io_context& io_context, const std::vector<uint8_t>& data, Function function, OnCongestion on_congestion) {
+    // Reconnecting cannot help if this payload would fail with an empty queue.
+    if (max_count_ == 0 || data.size() > max_bytes_) {
+      return false;
+    }
+
+    bool congested;
     {
       std::lock_guard lock(usage_->mutex);
-      if (usage_->count >= max_count_ || data.size() > max_bytes_ - usage_->bytes) {
-        return false;
+      congested = usage_->count >= max_count_ || data.size() > max_bytes_ - usage_->bytes;
+      if (!congested) {
+        ++usage_->count;
+        usage_->bytes += data.size();
       }
-      ++usage_->count;
-      usage_->bytes += data.size();
+    }
+
+    if (congested) {
+      on_congestion();
+      return false;
     }
 
     // If copying the payload or posting throws, the reservation is released.
     reservation reserved(usage_, data.size());
     asio::post(io_context,
-               [reserved = std::move(reserved), data, function = std::move(function)] {
+               [reserved = std::move(reserved), data, function = std::move(function)] mutable {
                  function(data);
                });
     return true;

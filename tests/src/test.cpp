@@ -36,6 +36,18 @@ public:
     p.handle_error(error);
   }
 
+  // Call on the peer's socket executor, or while that executor is idle.
+  struct buffers final {
+    size_t read_capacity;
+    bool read_in_progress;
+    size_t queued_writes;
+    bool write_in_progress;
+  };
+
+  [[nodiscard]] static buffers inspect_buffers(const peer& p) {
+    return {p.read_body_.capacity(), p.reading_body_, p.write_queue_.size(), p.writing_frame_.has_value()};
+  }
+
   template <typename Handler, typename... Args>
   static void emit(peer& p, Handler peer::handlers::* member, const Args&... args) {
     p.notifications_.emit(member, args...);
@@ -114,9 +126,21 @@ public:
     };
   }
 
+  // Call on the I/O runtime thread.
+  static std::optional<peer_id> first_peer_id(const server_state& server) {
+    if (server.peers_.empty()) {
+      return std::nullopt;
+    }
+    return server.peers_.begin()->first;
+  }
+
+  static bool has_submission_target(server_state& server, peer_id id) {
+    return !server.find_submission_target(id).expired();
+  }
+
   // Call on the dispatcher thread.
   static bool has_exposed_peer(server_state& server, peer_id id) {
-    return server.exposed_peer_ids_.contains(id);
+    return server.has_exposed_peer(id);
   }
 };
 
@@ -505,6 +529,18 @@ int main() {
     }));
   };
 
+  "unix_domain_stream::empty_peer_verifier_is_rejected_at_construction"_test = [] {
+    using namespace pqrs::unix_domain_stream;
+    auto source = std::make_shared<pqrs::dispatcher::pseudo_time_source>();
+    auto dispatcher = std::make_shared<pqrs::dispatcher::dispatcher>(source);
+    expect(throws<std::invalid_argument>([&] {
+      client connection(dispatcher, server_socket_file_path, {}, {});
+    }));
+    expect(throws<std::invalid_argument>([&] {
+      server listener(dispatcher, server_socket_file_path, {}, {});
+    }));
+  };
+
   "unix_domain_stream::request_manager_ignores_completed_request_timeout"_test = [] {
     std::cout << "TEST_CASE(unix_domain_stream::request_manager_ignores_completed_request_timeout)" << std::endl;
 
@@ -517,7 +553,7 @@ int main() {
       auto dispatcher = std::make_shared<pqrs::dispatcher::dispatcher>(time_source);
       pqrs::dispatcher::extra::dispatcher_client owner(dispatcher);
       asio::io_context io_ctx;
-      pqrs::unix_domain_stream::impl::request_manager requests(io_ctx, owner);
+      pqrs::unix_domain_stream::impl::request_manager requests(io_ctx, owner, 1);
       pqrs::unix_domain_stream::request_id id = 0;
       size_t timeout_actions = 0;
       std::atomic_size_t results = 0;
@@ -531,7 +567,7 @@ int main() {
       earlier.async_wait([&](const auto&) {
         switch (mode) {
           case completion::response:
-            requests.complete(id, {}, nullptr);
+            requests.complete(1, id, {}, nullptr);
             break;
           case completion::peer_closed:
             requests.complete_peer(1, asio::error::connection_reset);
@@ -543,13 +579,14 @@ int main() {
             break;
         }
       });
-      id = requests.add(1, std::chrono::milliseconds(-1), [&](const auto& error_code, auto) {
-        result = error_code;
-        ++results;
-      },
+      id = requests.add(1, asio::steady_timer::clock_type::now() - std::chrono::milliseconds(1), [&](const auto& error_code, auto) {
+                     result = error_code;
+                     ++results;
+                   },
                         [&] {
                           ++timeout_actions;
-                        });
+                        })
+               .value();
       io_ctx.run();
       expect(wait_dispatcher_barrier(dispatcher));
       expect(results.load() == 1);
@@ -562,6 +599,124 @@ int main() {
       owner.detach_from_dispatcher();
       dispatcher->terminate();
     }
+  };
+
+  "unix_domain_stream::io_timeouts_handle_extreme_millisecond_values"_test = [] {
+    using namespace pqrs::unix_domain_stream::impl;
+    using namespace std::chrono_literals;
+    using std::chrono::milliseconds;
+
+    for (auto timeout : {milliseconds::min(), milliseconds::max()}) {
+      auto time_source = std::make_shared<pqrs::dispatcher::hardware_time_source>();
+      auto dispatcher = std::make_shared<pqrs::dispatcher::dispatcher>(time_source);
+      pqrs::dispatcher::extra::dispatcher_client owner(dispatcher);
+      asio::io_context io_context;
+      request_manager requests(io_context, owner, 1);
+      operation_deadline deadline(io_context.get_executor());
+
+      bool deadline_expired = false;
+      deadline.start(timeout, [&] {
+        deadline_expired = true;
+      });
+      std::promise<asio::error_code> result;
+      auto completion = result.get_future();
+      auto id = requests.add(std::nullopt, asio_helper::time_point::after(timeout), [&](const auto& error, auto) {
+        result.set_value(error);
+      });
+
+      io_context.poll();
+      auto expires_immediately = timeout < 0ms;
+      expect(deadline_expired == expires_immediately);
+      expect(wait_dispatcher_barrier(dispatcher));
+      expect((completion.wait_for(0ms) == std::future_status::ready) == expires_immediately);
+
+      // Even a request with the largest timeout can complete and cancel its timer.
+      requests.complete(id.value(), {}, nullptr);
+      deadline.cancel();
+      io_context.restart();
+      io_context.poll();
+      expect(wait_dispatcher_barrier(dispatcher));
+      if (expect(completion.wait_for(0ms) == std::future_status::ready)) {
+        auto error = completion.get();
+        if (expires_immediately) {
+          expect(error == asio::error::timed_out);
+        } else {
+          expect(!error);
+        }
+      }
+      owner.detach_from_dispatcher();
+    }
+  };
+
+  "unix_domain_stream::long_dispatcher_intervals_preserve_the_deadline"_test = [] {
+    using namespace pqrs::unix_domain_stream::impl;
+    using namespace std::chrono_literals;
+
+    auto time_source = std::make_shared<pqrs::dispatcher::pseudo_time_source>();
+    time_source->set_now(pqrs::dispatcher::time_point(10ms));
+    auto dispatcher = std::make_shared<pqrs::dispatcher::dispatcher>(time_source);
+    pqrs::dispatcher::extra::dispatcher_client owner(dispatcher);
+    pqrs::dispatcher::extra::debounced_task task(owner);
+    std::promise<void> called;
+    auto completion = called.get_future();
+
+    schedule_after(owner, task, std::chrono::milliseconds::max(), [&] {
+      called.set_value();
+    });
+    expect(wait_dispatcher_barrier(dispatcher));
+    expect(completion.wait_for(0ms) == std::future_status::timeout);
+
+    const auto latest = pqrs::dispatcher::time_point::max();
+    time_source->set_now(latest - 1ms);
+    dispatcher->invoke();
+    expect(wait_dispatcher_barrier(dispatcher));
+    expect(completion.wait_for(0ms) == std::future_status::timeout);
+
+    time_source->set_now(latest);
+    dispatcher->invoke();
+    expect(completion.wait_for(3s) == std::future_status::ready);
+    owner.detach_from_dispatcher();
+  };
+
+  "unix_domain_stream::maximum_dispatcher_intervals_do_not_retry_immediately"_test = [] {
+    using namespace pqrs::unix_domain_stream;
+    using namespace std::chrono_literals;
+
+    const auto interval = std::chrono::milliseconds::max();
+    auto time_source = std::make_shared<pqrs::dispatcher::hardware_time_source>();
+    auto dispatcher = std::make_shared<pqrs::dispatcher::dispatcher>(time_source);
+    prepare_socket_file_path(server_socket_file_path);
+    const server_options server_parameters({}, {.bind_retry_interval = interval,
+                                                .socket_path_health_check_interval = interval});
+    const client_options client_parameters({}, {.reconnect_interval = interval});
+    std::atomic_size_t bound = 0;
+    std::atomic_size_t bind_failures = 0;
+    std::atomic_size_t connect_failures = 0;
+
+    server listener(dispatcher, server_socket_file_path, server_parameters);
+    server invalid_listener(dispatcher, {}, server_parameters);
+    client invalid_connection(dispatcher, {}, client_parameters);
+    auto listener_subscription = listener.connect({.bound = [&] {
+      ++bound;
+    }});
+    auto invalid_listener_subscription = invalid_listener.connect({.bind_failed = [&](const auto&) {
+      ++bind_failures;
+    }});
+    auto invalid_connection_subscription = invalid_connection.connect({.connect_failed = [&](const auto&) {
+      ++connect_failures;
+    }});
+    listener.async_start();
+    invalid_listener.async_start();
+    invalid_connection.async_start();
+
+    expect(wait_until([&] {
+      return bound.load() >= 1 && bind_failures.load() >= 1 && connect_failures.load() >= 1;
+    }));
+    std::this_thread::sleep_for(250ms);
+    expect(wait_dispatcher_barrier(dispatcher));
+    expect(bound.load() == 1_u);
+    expect(bind_failures.load() == 1_u);
+    expect(connect_failures.load() == 1_u);
   };
 
   "unix_domain_stream::options_parameters"_test = [] {
@@ -621,16 +776,16 @@ int main() {
     pqrs::unix_domain_stream::server server(dispatcher, server_socket_file_path);
 
     expect(throws<std::invalid_argument>([&] {
-      client.async_request({}, {});
+      static_cast<void>(client.async_request({}, {}));
     }));
     expect(throws<std::invalid_argument>([&] {
-      client.async_request({}, std::chrono::seconds(1), {});
+      static_cast<void>(client.async_request({}, std::chrono::seconds(1), {}));
     }));
     expect(throws<std::invalid_argument>([&] {
-      server.async_request(1, {}, {});
+      static_cast<void>(server.async_request(1, {}, {}));
     }));
     expect(throws<std::invalid_argument>([&] {
-      server.async_request(1, {}, std::chrono::seconds(1), {});
+      static_cast<void>(server.async_request(1, {}, std::chrono::seconds(1), {}));
     }));
   };
 
@@ -717,6 +872,501 @@ int main() {
     expect(client.async_send({1, 2, 3, 4}));
     expect(server.async_send(1, {1, 2, 3, 4}));
     invoke_on_io_context([] {});
+  };
+
+  "unix_domain_stream::pending_send_congestion_reconnects_only_the_affected_peer"_test = [] {
+    using namespace pqrs::unix_domain_stream;
+    using namespace std::chrono_literals;
+
+    for (bool server_congested : {false, true}) {
+      auto time_source = std::make_shared<pqrs::dispatcher::hardware_time_source>();
+      auto dispatcher = std::make_shared<pqrs::dispatcher::dispatcher>(time_source);
+      prepare_socket_file_path(server_socket_file_path);
+
+      const common_options::parameters limits{.max_pending_send_count = 1, .max_pending_send_bytes = 2};
+      server_options server_parameters(server_congested ? limits : common_options::parameters{});
+      client_options client_parameters(server_congested ? common_options::parameters{} : limits,
+                                       {.reconnect_interval = 100ms});
+      std::atomic<peer_id> target_id = 0;
+      std::atomic<peer_id> other_id = 0;
+      std::atomic<peer_id> replacement_id = 0;
+      std::atomic_size_t connections = 0;
+      std::atomic_size_t other_connections = 0;
+      std::atomic_size_t received_after_reconnect = 0;
+      std::atomic_size_t received_from_other = 0;
+      std::atomic_size_t congestion_errors = 0;
+      std::atomic_size_t rejected_completions = 0;
+      std::promise<asio::error_code> pending_result;
+      auto completion = pending_result.get_future();
+
+      server listener(dispatcher, server_socket_file_path, server_parameters);
+      client target(dispatcher, server_socket_file_path, client_parameters);
+      client other(dispatcher, server_socket_file_path);
+      auto listener_subscription = listener.connect({
+          .peer_connected = [&](auto id, const auto&) {
+            if (target_id == 0) {
+              target_id = id;
+            } else if (other_id == 0) {
+              other_id = id;
+            } else {
+              replacement_id = id;
+            }
+          },
+          .peer_error_occurred = [&](auto id, const auto& error) {
+            if (server_congested && id == target_id && error == asio::error::no_buffer_space) {
+              ++congestion_errors;
+            }
+          },
+          .received = [&](auto id, auto data) {
+            if (id == replacement_id && *data == std::vector<uint8_t>{42}) {
+              ++received_after_reconnect;
+            }
+            if (id == other_id && *data == std::vector<uint8_t>{43}) {
+              ++received_from_other;
+            }
+          },
+      });
+      auto target_subscription = target.connect({
+          .connected = [&](const auto&) {
+            ++connections;
+          },
+          .error_occurred = [&](const auto& error) {
+            if (!server_congested && error == asio::error::no_buffer_space) {
+              ++congestion_errors;
+            }
+          },
+      });
+      auto other_subscription = other.connect({
+          .connected = [&](const auto&) {
+            ++other_connections;
+          },
+      });
+      listener.async_start();
+      target.async_start();
+      if (!expect(wait_until([&] {
+            return target_id != 0 && connections == 1;
+          }))) {
+        dispatcher->terminate();
+        continue;
+      }
+      other.async_start();
+      if (!expect(wait_until([&] {
+            return other_id != 0 && other_connections == 1;
+          }))) {
+        dispatcher->terminate();
+        continue;
+      }
+
+      auto send = [&](const std::vector<uint8_t>& data) {
+        return server_congested ? listener.async_send(target_id, data) : target.async_send(data);
+      };
+      auto request = [&](const std::vector<uint8_t>& data, async_request_callback callback) {
+        if (server_congested) {
+          return listener.async_request(target_id, data, 3s, std::move(callback));
+        }
+        return target.async_request(data, 3s, std::move(callback));
+      };
+
+      expect(!send({1, 2, 3})); // Even an empty queue cannot accept this payload.
+      invoke_on_io_context([] {});
+      expect(wait_dispatcher_barrier(dispatcher));
+      expect(congestion_errors.load() == 0_u);
+
+      std::promise<void> io_blocked;
+      std::promise<void> release_io;
+      auto released = release_io.get_future();
+      asio::post(impl::runtime_test_access::get_io_context(), [&] {
+        io_blocked.set_value();
+        released.wait();
+      });
+      io_blocked.get_future().wait();
+
+      expect(request({1, 2}, [&](const auto& error, auto) {
+        pending_result.set_value(error);
+      }));
+      expect(!request({3}, [&](const auto&, auto) {
+        ++rejected_completions;
+      }));
+      for (int i = 0; i < 4; ++i) {
+        expect(!send({}));
+      }
+
+      release_io.set_value();
+      if (expect(completion.wait_for(3s) == std::future_status::ready)) {
+        expect(completion.get() == asio::error::no_buffer_space);
+      }
+      expect(wait_until([&] {
+        return replacement_id != 0 && connections == 2;
+      }));
+      expect(congestion_errors.load() == 1_u);
+      expect(rejected_completions.load() == 0_u);
+
+      expect(target.async_send({42}));
+      expect(other.async_send({43}));
+      expect(wait_until([&] {
+        return received_after_reconnect == 1 && received_from_other == 1;
+      }));
+      expect(other_connections.load() == 1_u);
+      dispatcher->terminate();
+    }
+  };
+
+  "unix_domain_stream::receive_delivery_is_bounded_while_dispatcher_is_blocked"_test = [] {
+    using namespace pqrs::unix_domain_stream;
+    using namespace std::chrono_literals;
+
+    for (bool server_receives : {false, true}) {
+      auto time_source = std::make_shared<pqrs::dispatcher::hardware_time_source>();
+      auto server_dispatcher = std::make_shared<pqrs::dispatcher::dispatcher>(time_source);
+      auto client_dispatcher = std::make_shared<pqrs::dispatcher::dispatcher>(time_source);
+      auto receiver_dispatcher = server_receives ? server_dispatcher : client_dispatcher;
+      prepare_socket_file_path(server_socket_file_path);
+
+      const common_options::parameters limits{.max_pending_receive_count = 2};
+      auto options = make_options();
+      auto server_parameters = server_receives ? server_options(limits) : options.server;
+      auto client_parameters = server_receives ? options.client : client_options(limits);
+      client_parameters.client_parameters.reconnect_interval = 10s;
+      std::atomic<peer_id> connected_peer = 0;
+      std::atomic_bool connected = false;
+      std::atomic_size_t deliveries = 0;
+      std::atomic_size_t overflow_errors = 0;
+      std::atomic_bool remote_closed = false;
+      std::atomic_bool receiver_closed = false;
+      std::vector<std::shared_ptr<const std::vector<uint8_t>>> retained_payloads;
+
+      auto record_delivery = [&](const auto& payload) {
+        retained_payloads.push_back(payload.get());
+        ++deliveries;
+      };
+      auto record_error = [&](const auto& error) {
+        if (error == asio::error::no_buffer_space) {
+          ++overflow_errors;
+        }
+      };
+      test_server server(server_dispatcher, server_socket_file_path, server_parameters);
+      test_client client(client_dispatcher, server_socket_file_path, client_parameters);
+      auto server_subscription = server->connect({
+          .peer_connected = [&](auto id, const auto&) {
+            connected_peer = id;
+          },
+          .peer_closed = [&](auto) {
+            (server_receives ? receiver_closed : remote_closed) = true;
+          },
+          .peer_error_occurred = [&](auto, const auto& error) {
+            if (server_receives) {
+              record_error(error);
+            }
+          },
+          .received = [&](auto, auto payload) {
+            record_delivery(payload);
+          },
+          .request_received = [&](auto, auto, auto payload) {
+            record_delivery(payload);
+          },
+      });
+      auto client_subscription = client->connect({
+          .connected = [&](const auto&) {
+            connected = true;
+          },
+          .closed = [&] {
+            (server_receives ? remote_closed : receiver_closed) = true;
+          },
+          .error_occurred = [&](const auto& error) {
+            if (!server_receives) {
+              record_error(error);
+            }
+          },
+          .received = record_delivery,
+          .request_received = [&](auto, auto payload) {
+            record_delivery(payload);
+          },
+      });
+
+      server->async_start();
+      expect(wait_until([&] {
+        return std::filesystem::exists(server_socket_file_path);
+      }));
+      client->async_start();
+      if (expect(wait_until([&] {
+            return connected && connected_peer != 0;
+          }))) {
+        auto send = [&](const auto& payload) {
+          return server_receives ? client->async_send(payload) : server->async_send(connected_peer, payload);
+        };
+        for (size_t i = 1; i <= 3; ++i) {
+          expect(send(std::vector<uint8_t>{1}));
+          expect(wait_until([&] {
+            return deliveries == i;
+          }));
+          expect(wait_dispatcher_barrier(receiver_dispatcher));
+        }
+
+        pqrs::dispatcher::extra::dispatcher_client blocker(receiver_dispatcher);
+        std::promise<void> blocked;
+        std::promise<void> release;
+        auto released = release.get_future();
+        blocker.enqueue_to_dispatcher([&] {
+          blocked.set_value();
+          released.wait();
+        });
+        blocked.get_future().wait();
+
+        expect(send(std::vector<uint8_t>{}));
+        const auto completion = [](const auto&, auto) {};
+        if (server_receives) {
+          expect(client->async_request({}, 10s, completion));
+        } else {
+          expect(server->async_request(connected_peer, {}, 10s, completion));
+        }
+        expect(send(std::vector<uint8_t>{}));
+        // The sending side sees the transport close before the receiver resumes dispatch.
+        expect(wait_until([&] {
+          return remote_closed.load();
+        }));
+        expect(deliveries.load() == 3_u);
+        release.set_value();
+        blocker.detach_from_dispatcher();
+
+        expect(wait_until([&] {
+          return receiver_closed.load();
+        }));
+        expect(overflow_errors.load() == 1_u);
+        expect(deliveries.load() <= 5_u);
+      }
+
+      client.reset();
+      server.reset();
+      client_dispatcher->terminate();
+      server_dispatcher->terminate();
+    }
+  };
+
+  "unix_domain_stream::responses_share_the_receive_delivery_limit"_test = [] {
+    using namespace pqrs::unix_domain_stream;
+    using namespace std::chrono_literals;
+
+    for (bool server_requests : {false, true}) {
+      auto time_source = std::make_shared<pqrs::dispatcher::hardware_time_source>();
+      auto server_dispatcher = std::make_shared<pqrs::dispatcher::dispatcher>(time_source);
+      auto client_dispatcher = std::make_shared<pqrs::dispatcher::dispatcher>(time_source);
+      auto requester_dispatcher = server_requests ? server_dispatcher : client_dispatcher;
+      prepare_socket_file_path(server_socket_file_path);
+
+      const common_options::parameters limits{.max_pending_receive_count = 1};
+      auto options = make_options();
+      auto server_parameters = server_requests ? server_options(limits) : options.server;
+      auto client_parameters = server_requests ? options.client : client_options(limits);
+      client_parameters.client_parameters.reconnect_interval = 10s;
+      std::atomic<peer_id> connected_peer = 0;
+      std::atomic_bool connected = false;
+      std::atomic_bool responder_closed = false;
+      std::promise<async_request_test_result> first_result;
+      std::promise<async_request_test_result> second_result;
+      auto first_completion = first_result.get_future();
+      auto second_completion = second_result.get_future();
+
+      test_server server(server_dispatcher, server_socket_file_path, server_parameters);
+      test_client client(client_dispatcher, server_socket_file_path, client_parameters);
+      auto server_subscription = server->connect({
+          .peer_connected = [&](auto id, const auto&) {
+            connected_peer = id;
+          },
+          .peer_closed = [&](auto) {
+            if (!server_requests) {
+              responder_closed = true;
+            }
+          },
+          .request_received = [&](auto id, auto request, auto data) {
+            expect(server->async_respond(id, request, *data));
+          },
+      });
+      auto client_subscription = client->connect({
+          .connected = [&](const auto&) {
+            connected = true;
+          },
+          .closed = [&] {
+            if (server_requests) {
+              responder_closed = true;
+            }
+          },
+          .request_received = [&](auto request, auto data) {
+            expect(client->async_respond(request, *data));
+          },
+      });
+
+      server->async_start();
+      expect(wait_until([&] {
+        return std::filesystem::exists(server_socket_file_path);
+      }));
+      client->async_start();
+      if (expect(wait_until([&] {
+            return connected && connected_peer != 0;
+          }))) {
+        pqrs::dispatcher::extra::dispatcher_client blocker(requester_dispatcher);
+        std::promise<void> blocked;
+        std::promise<void> release;
+        auto released = release.get_future();
+        blocker.enqueue_to_dispatcher([&] {
+          blocked.set_value();
+          released.wait();
+        });
+        blocked.get_future().wait();
+
+        auto submit = [&](uint8_t payload, auto& result) {
+          auto completion = [&result](const auto& error, auto data) {
+            result.set_value({error, data});
+          };
+          if (server_requests) {
+            expect(server->async_request(connected_peer, {payload}, 10s, std::move(completion)));
+          } else {
+            expect(client->async_request({payload}, 10s, std::move(completion)));
+          }
+        };
+        submit(1, first_result);
+        submit(2, second_result);
+        expect(wait_until([&] {
+          return responder_closed.load();
+        }));
+        release.set_value();
+        blocker.detach_from_dispatcher();
+
+        if (expect(first_completion.wait_for(3s) == std::future_status::ready)) {
+          auto [error, data] = first_completion.get();
+          expect(!error);
+          expect(data && *data == std::vector<uint8_t>{1});
+        }
+        if (expect(second_completion.wait_for(3s) == std::future_status::ready)) {
+          auto [error, data] = second_completion.get();
+          expect(error == asio::error::no_buffer_space);
+          expect(data == nullptr);
+        }
+      }
+
+      client.reset();
+      server.reset();
+      client_dispatcher->terminate();
+      server_dispatcher->terminate();
+    }
+  };
+
+  "unix_domain_stream::pending_request_limit_is_per_connection"_test = [] {
+    using namespace pqrs::unix_domain_stream;
+    using namespace std::chrono_literals;
+
+    auto time_source = std::make_shared<pqrs::dispatcher::hardware_time_source>();
+    auto dispatcher = std::make_shared<pqrs::dispatcher::dispatcher>(time_source);
+    prepare_socket_file_path(server_socket_file_path);
+
+    const common_options::parameters limits{.max_pending_request_count = 1};
+    const std::vector<uint8_t> hold{1};
+    const std::vector<uint8_t> echo{42};
+    std::atomic<peer_id> target_id = 0;
+    std::atomic<peer_id> other_id = 0;
+    std::atomic_size_t target_connections = 0;
+    std::promise<std::pair<peer_id, request_id>> received_from_client;
+    std::promise<client::request> received_from_server;
+    auto client_request = received_from_client.get_future();
+    auto server_request = received_from_server.get_future();
+
+    test_server server(dispatcher, server_socket_file_path, server_options(limits));
+    test_client target(dispatcher, server_socket_file_path, client_options(limits));
+    test_client other(dispatcher, server_socket_file_path, make_options());
+    auto server_subscription = server->connect({
+        .peer_connected = [&](auto id, const auto&) {
+          if (target_id == 0) {
+            target_id = id;
+          } else {
+            other_id = id;
+          }
+        },
+        .request_received = [&](auto id, auto request, auto data) {
+          if (*data == hold) {
+            received_from_client.set_value({id, request});
+          } else {
+            expect(server->async_respond(id, request, *data));
+          }
+        },
+    });
+    auto target_subscription = target->connect({
+        .connected = [&](const auto&) {
+          ++target_connections;
+        },
+        .request_received = [&](auto request, auto data) {
+          if (*data == hold) {
+            received_from_server.set_value(request);
+          } else {
+            expect(target->async_respond(request, *data));
+          }
+        },
+    });
+    auto other_subscription = other->connect({
+        .request_received = [&](auto request, auto data) {
+          expect(other->async_respond(request, *data));
+        },
+    });
+    server->async_start();
+    target->async_start();
+    const auto target_ready = wait_until([&] {
+      return target_id != 0 && target_connections == 1;
+    });
+    expect(target_ready);
+    if (target_ready) {
+      other->async_start();
+      if (expect(wait_until([&] {
+            return other_id != 0;
+          }))) {
+        const auto original_target_id = target_id.load();
+        auto submit = [&](std::optional<peer_id> id, const std::vector<uint8_t>& data) {
+          auto promise = std::make_shared<std::promise<async_request_test_result>>();
+          auto result = promise->get_future();
+          auto completion = [promise](const auto& error, auto data) {
+            promise->set_value({error, data});
+          };
+          if (id) {
+            expect(server->async_request(*id, data, 10s, std::move(completion)));
+          } else {
+            expect(target->async_request(data, 10s, std::move(completion)));
+          }
+          return result;
+        };
+        auto check = [](auto result, const asio::error_code& expected_error, const auto& payload) {
+          if (expect(result.wait_for(3s) == std::future_status::ready)) {
+            auto [error, data] = result.get();
+            expect(error == expected_error);
+            if (expected_error) {
+              expect(data == nullptr);
+            } else {
+              expect(data && *data == payload);
+            }
+          }
+        };
+
+        auto client_held = submit(std::nullopt, hold);
+        auto server_held = submit(original_target_id, hold);
+        const auto both_received = client_request.wait_for(3s) == std::future_status::ready &&
+                                   server_request.wait_for(3s) == std::future_status::ready;
+        if (expect(both_received)) {
+          check(submit(std::nullopt, echo), asio::error::try_again, echo);
+          check(submit(original_target_id, echo), asio::error::try_again, echo);
+          check(submit(other_id.load(), echo), {}, echo);
+
+          auto [id, request] = client_request.get();
+          expect(server->async_respond(id, request, hold));
+          expect(target->async_respond(server_request.get(), hold));
+          check(std::move(client_held), {}, hold);
+          check(std::move(server_held), {}, hold);
+
+          check(submit(std::nullopt, echo), {}, echo);
+          check(submit(original_target_id, echo), {}, echo);
+          expect(target_connections.load() == 1_u);
+        }
+      }
+    }
+    other.reset();
+    target.reset();
+    server.reset();
+    dispatcher->terminate();
   };
 
   "unix_domain_stream::destruction_does_not_wait_for_io_context"_test = [] {
@@ -1123,9 +1773,9 @@ int main() {
           },
       });
       std::promise<asio::error_code> completed;
-      client->async_request({1}, std::chrono::hours(1), [&](const auto& error_code, auto) {
+      expect(client->async_request({1}, std::chrono::hours(1), [&](const auto& error_code, auto) {
         completed.set_value(error_code);
-      });
+      }));
 
       // Hold I/O while peer signals queue their forwarding work. These are
       // real peer slots, invoked directly to control the cross-thread order.
@@ -1145,8 +1795,9 @@ int main() {
         using pqrs::unix_domain_stream::impl::peer_test_access;
         using peer_handlers = pqrs::unix_domain_stream::impl::peer::handlers;
         pqrs::not_null_shared_ptr_t<const std::vector<uint8_t>> buffer(std::make_shared<const std::vector<uint8_t>>());
-        peer_test_access::emit(*peer, &peer_handlers::received, buffer);
-        peer_test_access::emit(*peer, &peer_handlers::request_received, 1, buffer);
+        const pqrs::unix_domain_stream::impl::peer::received_payload delivery{buffer, {}};
+        peer_test_access::emit(*peer, &peer_handlers::received, delivery);
+        peer_test_access::emit(*peer, &peer_handlers::request_received, 1, delivery);
         peer_test_access::emit(*peer, &peer_handlers::error_occurred, asio::error::connection_reset);
         asio::post(pqrs::unix_domain_stream::impl::runtime_test_access::get_io_context(), [peer] {
           peer_test_access::emit(*peer, &peer_handlers::transport_closed, asio::error::connection_reset);
@@ -1188,53 +1839,61 @@ int main() {
     }
   };
 
-  "unix_domain_stream::overlong_socket_path_reports_error"_test = [] {
-    std::cout << "TEST_CASE(unix_domain_stream::overlong_socket_path_reports_error)" << std::endl;
+  "unix_domain_stream::invalid_socket_path_reports_error"_test = [] {
+    auto embedded_nul = server_socket_file_path.native();
+    embedded_nul.push_back(std::filesystem::path::value_type{});
+    embedded_nul += ".suffix";
 
-    // Endpoint construction must report an error rather than terminate the I/O thread.
-    auto time_source = std::make_shared<pqrs::dispatcher::hardware_time_source>();
-    auto dispatcher = std::make_shared<pqrs::dispatcher::dispatcher>(time_source);
-    auto path = server_socket_file_path.parent_path() / std::string(256, 'x');
-    std::atomic_size_t bind_failures = 0;
-    std::atomic_size_t connect_failures = 0;
-    std::atomic_size_t successes = 0;
-    auto server = std::make_unique<pqrs::unix_domain_stream::server>(dispatcher, path, make_options());
-    auto client = std::make_unique<pqrs::unix_domain_stream::client>(dispatcher, path, make_options());
-    auto server_bind_failed_subscription = server->connect({
-        .bind_failed = [&](const auto& error_code) {
-          expect(dispatcher->dispatcher_thread());
-          expect(error_code == asio::error::name_too_long);
-          ++bind_failures;
-        },
-    });
-    auto client_connect_failed_subscription = client->connect({
-        .connect_failed = [&](const auto& error_code) {
-          expect(dispatcher->dispatcher_thread());
-          expect(error_code == asio::error::name_too_long);
-          ++connect_failures;
-        },
-    });
-    auto server_subscription = server->connect({
-        .bound = [&] {
-          ++successes;
-        },
-    });
-    auto client_subscription = client->connect({
-        .connected = [&](const auto&) {
-          ++successes;
-        },
-    });
-    server->async_start();
-    client->async_start();
+    using test_case = std::pair<std::filesystem::path, asio::error_code>;
+    for (const auto& [path, expected_error] : {
+             test_case{server_socket_file_path.parent_path() / std::string(256, 'x'), asio::error::name_too_long},
+             test_case{{}, asio::error::invalid_argument},
+             test_case{embedded_nul, asio::error::invalid_argument},
+         }) {
+      // Endpoint construction must report an error rather than terminate the I/O thread.
+      auto time_source = std::make_shared<pqrs::dispatcher::hardware_time_source>();
+      auto dispatcher = std::make_shared<pqrs::dispatcher::dispatcher>(time_source);
+      std::atomic_size_t bind_failures = 0;
+      std::atomic_size_t connect_failures = 0;
+      std::atomic_size_t successes = 0;
+      auto server = std::make_unique<pqrs::unix_domain_stream::server>(dispatcher, path, make_options());
+      auto client = std::make_unique<pqrs::unix_domain_stream::client>(dispatcher, path, make_options());
+      auto server_bind_failed_subscription = server->connect({
+          .bind_failed = [&](const auto& error_code) {
+            expect(dispatcher->dispatcher_thread());
+            expect(error_code == expected_error);
+            ++bind_failures;
+          },
+      });
+      auto client_connect_failed_subscription = client->connect({
+          .connect_failed = [&](const auto& error_code) {
+            expect(dispatcher->dispatcher_thread());
+            expect(error_code == expected_error);
+            ++connect_failures;
+          },
+      });
+      auto server_subscription = server->connect({
+          .bound = [&] {
+            ++successes;
+          },
+      });
+      auto client_subscription = client->connect({
+          .connected = [&](const auto&) {
+            ++successes;
+          },
+      });
+      server->async_start();
+      client->async_start();
 
-    // Retry must remain functional after an invalid endpoint is rejected.
-    expect(wait_until([&] {
-      return bind_failures.load() >= 2 && connect_failures.load() >= 2;
-    }));
-    expect(successes.load() == 0);
-    client.reset();
-    server.reset();
-    dispatcher->terminate();
+      // Retry must remain functional after an invalid endpoint is rejected.
+      expect(wait_until([&] {
+        return bind_failures.load() >= 2 && connect_failures.load() >= 2;
+      }));
+      expect(successes.load() == 0);
+      client.reset();
+      server.reset();
+      dispatcher->terminate();
+    }
   };
 
   "unix_domain_stream::client_discards_connected_after_stop_or_invalidate"_test = [] {
@@ -1360,7 +2019,7 @@ int main() {
         },
         .received = [&](auto peer_id, auto&& buffer) {
           server_received_count += buffer->size();
-          server->async_send(peer_id, *buffer);
+          expect(server->async_send(peer_id, *buffer));
         },
     });
     server->async_start();
@@ -1389,7 +2048,7 @@ int main() {
     data[0] = 10;
     data[1] = 20;
     data[2] = 30;
-    client->async_send(data);
+    expect(client->async_send(data));
 
     expect(wait_until([&] {
       return client_received_count.load() == 32_i;
@@ -1534,7 +2193,7 @@ int main() {
             },
             .received = [this](auto peer_id, auto&& buffer) {
               for (size_t i = 0; i < send_count_per_peer_; ++i) {
-                server_ptr_->async_send(peer_id, *outbound_payload_);
+                static_cast<void>(server_ptr_->async_send(peer_id, *outbound_payload_));
               }
               server_received_count_ += buffer->size();
             },
@@ -1683,7 +2342,7 @@ int main() {
         },
         .received = [&](auto peer_id, auto&& buffer) {
           server_received_count += buffer->size();
-          server->async_send(peer_id, *buffer);
+          expect(server->async_send(peer_id, *buffer));
         },
     });
     server->async_start();
@@ -1718,7 +2377,7 @@ int main() {
 
     // Prove the existing connection still works by sending user data through
     // the established client -> server -> client echo path.
-    client->async_send(std::vector<uint8_t>(24, 42));
+    expect(client->async_send(std::vector<uint8_t>(24, 42)));
 
     expect(wait_until([&] {
       return client_received_count.load() == 24_i;
@@ -1979,6 +2638,77 @@ int main() {
     dispatcher = nullptr;
   };
 
+  "unix_domain_stream::server_exposes_send_targets_after_verification"_test = [] {
+    using namespace pqrs::unix_domain_stream;
+    using namespace std::chrono_literals;
+    using access = impl::server_test_access;
+
+    auto time_source = std::make_shared<pqrs::dispatcher::hardware_time_source>();
+    auto dispatcher = std::make_shared<pqrs::dispatcher::dispatcher>(time_source);
+    prepare_socket_file_path(server_socket_file_path);
+    std::promise<void> verifier_entered;
+    auto entered = verifier_entered.get_future();
+    std::promise<void> release_verifier;
+    auto released = release_verifier.get_future();
+    std::atomic_bool bound = false;
+    std::atomic_bool received = false;
+    std::atomic<peer_id> verified_peer = 0;
+    auto options = make_options();
+    auto server = std::make_shared<impl::server_state>(dispatcher, server_socket_file_path, options.server,
+                                                       [&](const auto&) {
+                                                         verifier_entered.set_value();
+                                                         released.wait();
+                                                         return true;
+                                                       });
+    auto server_subscription = server->connect({
+        .bound = [&] {
+          bound = true;
+        },
+        .peer_connected = [&](auto id, const auto&) {
+          verified_peer = id;
+        },
+    });
+    test_client client(dispatcher, server_socket_file_path, options);
+    auto client_subscription = client->connect({
+        .received = [&](auto data) {
+          received = *data == std::vector<uint8_t>{42};
+        },
+    });
+
+    server->async_start();
+    expect(wait_until([&] {
+      return bound.load();
+    }));
+    client->async_start();
+    const auto verification_started = entered.wait_for(3s) == std::future_status::ready;
+    if (expect(verification_started)) {
+      invoke_on_io_context([&] {
+        auto id = access::first_peer_id(*server);
+        if (expect(id.has_value())) {
+          expect(!access::has_submission_target(*server, *id));
+        }
+      });
+      expect(verified_peer.load() == 0_u);
+    }
+    release_verifier.set_value();
+
+    if (expect(wait_until([&] {
+          return verified_peer != 0;
+        }))) {
+      expect(access::has_submission_target(*server, verified_peer));
+      expect(server->async_send(verified_peer, {42}));
+      expect(wait_until([&] {
+        return received.load();
+      }));
+    }
+
+    client.reset();
+    server->async_shutdown();
+    server.reset();
+    invoke_on_io_context([] {});
+    dispatcher->terminate();
+  };
+
   "unix_domain_stream::server_drops_unverified_peer_data"_test = [] {
     std::cout << "TEST_CASE(unix_domain_stream::server_drops_unverified_peer_data)" << std::endl;
 
@@ -2145,6 +2875,73 @@ int main() {
     dispatcher = nullptr;
   };
 
+  "unix_domain_stream::throwing_verifier_rejects_the_connection_and_allows_retry"_test = [] {
+    using namespace pqrs::unix_domain_stream;
+
+    for (bool server_verifies : {false, true}) {
+      auto time_source = std::make_shared<pqrs::dispatcher::hardware_time_source>();
+      auto dispatcher = std::make_shared<pqrs::dispatcher::dispatcher>(time_source);
+      prepare_socket_file_path(server_socket_file_path);
+
+      std::atomic_size_t verification_attempts = 0;
+      std::atomic_size_t verification_failures = 0;
+      std::atomic_size_t client_connections = 0;
+      std::atomic_size_t server_connections = 0;
+      std::atomic_size_t messages = 0;
+      auto verifier = [&](const peer_credentials&) {
+        if (++verification_attempts == 1) {
+          throw std::runtime_error("test verifier rejected the first connection");
+        }
+        return true;
+      };
+
+      using peer_verifier = std::function<bool(const peer_credentials&)>;
+      test_server server(dispatcher, server_socket_file_path, make_options(),
+                         server_verifies ? peer_verifier(verifier) : peer_verifier(default_verify_peer));
+      test_client client(dispatcher, server_socket_file_path, make_options(),
+                         server_verifies ? peer_verifier(default_client_verify_peer) : peer_verifier(verifier));
+      auto server_subscription = server->connect({
+          .peer_connected = [&](auto, const auto&) {
+            ++server_connections;
+          },
+          .received = [&](auto, auto data) {
+            if (*data == std::vector<uint8_t>{42}) {
+              ++messages;
+            }
+          },
+      });
+      auto client_subscription = client->connect({
+          .connected = [&](const auto&) {
+            ++client_connections;
+          },
+          .peer_verification_failed = [&](const auto&) {
+            ++verification_failures;
+          },
+      });
+      server->async_start();
+      client->async_start();
+
+      if (expect(wait_until([&] {
+            return verification_attempts >= 2 && client_connections >= 1 && server_connections >= 1;
+          }))) {
+        expect(client->async_send({42}));
+        expect(wait_until([&] {
+          return messages == 1;
+        }));
+      }
+      expect(verification_failures.load() == (server_verifies ? 0u : 1u));
+      if (server_verifies) {
+        expect(server_connections.load() == 1_u);
+      } else {
+        expect(client_connections.load() == 1_u);
+      }
+
+      client.reset();
+      server.reset();
+      dispatcher->terminate();
+    }
+  };
+
   "unix_domain_stream::peer_dispatcher_callbacks_do_not_keep_peer_alive"_test = [] {
     std::cout << "TEST_CASE(unix_domain_stream::peer_dispatcher_callbacks_do_not_keep_peer_alive)" << std::endl;
 
@@ -2293,6 +3090,229 @@ int main() {
     }
   };
 
+  "unix_domain_stream::closing_a_retained_peer_releases_its_buffers"_test = [] {
+    using namespace pqrs::unix_domain_stream::impl;
+    using namespace std::chrono_literals;
+
+    auto time_source = std::make_shared<pqrs::dispatcher::hardware_time_source>();
+    auto dispatcher = std::make_shared<pqrs::dispatcher::dispatcher>(time_source);
+    for (bool body_read_pending : {false, true}) {
+      asio::io_context io_context;
+      asio::local::stream_protocol::socket socket(io_context);
+      asio::local::stream_protocol::socket remote(io_context);
+      asio::local::connect_pair(socket, remote);
+
+      // Keep one write active and queue a second frame behind it.
+      socket.set_option(asio::socket_base::send_buffer_size(4096));
+      socket.non_blocking(true);
+      std::array<uint8_t, 4096> filler{};
+      asio::error_code error;
+      while (socket.write_some(asio::buffer(filler), error) != 0) {
+      }
+      while (socket.write_some(asio::buffer(filler.data(), 1), error) != 0) {
+      }
+      expect(error == asio::error::would_block || error == asio::error::try_again);
+
+      const auto frame = protocol::make_user_data_frame(std::vector<uint8_t>(1024, 42));
+      asio::write(remote, asio::buffer(frame.data(), body_read_pending ? protocol::header_size : frame.size()));
+
+      auto connection = std::make_shared<peer>(dispatcher, std::move(socket), make_options().client);
+      size_t close_calls = 0;
+      connection->set_handlers({
+          .transport_closed = [&](const auto&) {
+            ++close_calls;
+            const auto buffers = peer_test_access::inspect_buffers(*connection);
+            expect(buffers.queued_writes == 0_u);
+            expect(buffers.write_in_progress);
+            expect((buffers.read_capacity > 0) == body_read_pending);
+          },
+      });
+      connection->async_start();
+      asio::post(io_context, [&] {
+        connection->send({1});
+        connection->send({2});
+      });
+      io_context.run_for(50ms);
+
+      const auto before = peer_test_access::inspect_buffers(*connection);
+      expect(before.read_capacity > 0_u);
+      expect(before.read_in_progress == body_read_pending);
+      expect(before.queued_writes == 1_u);
+      expect(before.write_in_progress);
+
+      connection->async_close();
+      io_context.restart();
+      io_context.run();
+
+      const auto after = peer_test_access::inspect_buffers(*connection);
+      expect(close_calls == 1_u);
+      expect(after.read_capacity == 0_u);
+      expect(!after.read_in_progress);
+      expect(after.queued_writes == 0_u);
+      expect(!after.write_in_progress);
+    }
+    dispatcher->terminate();
+  };
+
+  "unix_domain_stream::invalid_initial_frames_do_not_make_the_peer_ready"_test = [] {
+    using namespace pqrs::unix_domain_stream::impl;
+    using namespace std::chrono_literals;
+    auto time_source = std::make_shared<pqrs::dispatcher::hardware_time_source>();
+    auto dispatcher = std::make_shared<pqrs::dispatcher::dispatcher>(time_source);
+    const std::vector<uint8_t> oversized(9, 1);
+    const auto bad_frames = {
+        protocol::make_user_data_frame(oversized),
+        protocol::make_frame(protocol::message_type::request, nullptr, 0),
+        protocol::make_frame(protocol::message_type::response, nullptr, 0),
+    };
+
+    for (const auto& frame : bad_frames) {
+      asio::io_context io_context;
+      asio::local::stream_protocol::socket socket(io_context);
+      asio::local::stream_protocol::socket remote(io_context);
+      asio::local::connect_pair(socket, remote);
+
+      std::atomic_size_t ready = 0;
+      std::atomic_size_t size_errors = 0;
+      auto connection = std::make_shared<peer>(
+          dispatcher, std::move(socket), pqrs::unix_domain_stream::common_options({.max_message_size = 8}));
+      connection->set_handlers({
+          .ready = [&] {
+            ++ready;
+          },
+          .error_occurred = [&](const auto& error) {
+            if (error == asio::error::message_size) {
+              ++size_errors;
+            }
+          },
+      });
+      asio::write(remote, asio::buffer(frame));
+      connection->async_start();
+      io_context.run_for(250ms);
+      expect(wait_dispatcher_barrier(dispatcher));
+      expect(size_errors.load() == 1_u);
+      expect(ready.load() == 0_u);
+
+      connection->async_close();
+      io_context.restart();
+      io_context.run();
+    }
+    dispatcher->terminate();
+  };
+
+  "unix_domain_stream::a_slow_health_check_reply_keeps_the_connection_internal"_test = [] {
+    using namespace pqrs::unix_domain_stream::impl;
+    using namespace std::chrono_literals;
+    auto time_source = std::make_shared<pqrs::dispatcher::hardware_time_source>();
+    auto dispatcher = std::make_shared<pqrs::dispatcher::dispatcher>(time_source);
+
+    asio::io_context io_context;
+    asio::local::stream_protocol::socket socket(io_context);
+    asio::local::stream_protocol::socket remote(io_context);
+    asio::local::connect_pair(socket, remote);
+
+    // Fill the outgoing socket buffer so the reply stays pending past the ready deadline.
+    socket.set_option(asio::socket_base::send_buffer_size(4096));
+    socket.non_blocking(true);
+    std::array<uint8_t, 4096> filler{};
+    asio::error_code error;
+    while (socket.write_some(asio::buffer(filler), error) != 0) {
+    }
+    while (socket.write_some(asio::buffer(filler.data(), 1), error) != 0) {
+    }
+    expect(error == asio::error::would_block || error == asio::error::try_again);
+
+    std::atomic_size_t ready = 0;
+    auto connection = std::make_shared<peer>(dispatcher, std::move(socket), make_options().server);
+    connection->set_handlers({.ready = [&] {
+      ++ready;
+    }});
+    asio::write(remote, asio::buffer(protocol::make_health_check_frame()));
+    connection->async_start();
+    io_context.run_for(250ms);
+    expect(connection->is_open());
+    expect(wait_dispatcher_barrier(dispatcher));
+    expect(ready.load() == 0_u);
+
+    connection->async_close();
+    io_context.restart();
+    io_context.run();
+    dispatcher->terminate();
+  };
+
+  "unix_domain_stream::expired_requests_are_removed_before_their_write_starts"_test = [] {
+    using namespace pqrs::unix_domain_stream;
+    using namespace pqrs::unix_domain_stream::impl;
+    using namespace std::chrono_literals;
+
+    auto time_source = std::make_shared<pqrs::dispatcher::hardware_time_source>();
+    auto dispatcher = std::make_shared<pqrs::dispatcher::dispatcher>(time_source);
+    for (bool discard_on_timeout : {false, true}) {
+      asio::io_context io_context;
+      asio::local::stream_protocol::socket socket(io_context);
+      asio::local::stream_protocol::socket remote(io_context);
+      asio::local::connect_pair(socket, remote);
+
+      // Block the active write until the two queued request deadlines differ.
+      socket.set_option(asio::socket_base::send_buffer_size(4096));
+      socket.non_blocking(true);
+      std::array<uint8_t, 4096> filler{};
+      size_t filled_bytes = 0;
+      asio::error_code error;
+      while (auto count = socket.write_some(asio::buffer(filler), error)) {
+        filled_bytes += count;
+      }
+      while (auto count = socket.write_some(asio::buffer(filler.data(), 1), error)) {
+        filled_bytes += count;
+      }
+      expect(error == asio::error::would_block || error == asio::error::try_again);
+
+      common_options options({
+          .max_send_queue_size = discard_on_timeout ? 2u : 3u,
+          .invalidate_connection_on_request_error = false,
+      });
+      auto connection = std::make_shared<peer>(dispatcher, std::move(socket), options);
+      asio::steady_timer timeout(io_context);
+      asio::post(io_context, [&] {
+        auto deadline = asio_helper::time_point::after(20ms);
+        connection->send({10});
+        connection->send_request(11, {11}, deadline);
+        timeout.expires_at(deadline);
+        timeout.async_wait([&](const auto& error) {
+          if (!error) {
+            if (discard_on_timeout) {
+              // A later submission can use the slot freed by the timed-out request.
+              connection->discard_expired_requests();
+            }
+            connection->send_request(12, {12}, asio_helper::time_point::after(3s));
+          }
+        });
+      });
+      io_context.run_for(75ms);
+      expect(connection->is_open());
+
+      std::vector<uint8_t> already_written(filled_bytes);
+      asio::read(remote, asio::buffer(already_written));
+      io_context.restart();
+      io_context.run_for(250ms);
+
+      auto expected = protocol::make_user_data_frame({10});
+      auto next_frame = protocol::make_request_frame(12, {12});
+      expected.insert(expected.end(), next_frame.begin(), next_frame.end());
+      std::vector<uint8_t> received(expected.size());
+      remote.non_blocking(true);
+      asio::read(remote, asio::buffer(received), error);
+      expect(!error);
+      expect(received == expected);
+      expect(connection->is_open());
+
+      connection->async_close();
+      io_context.restart();
+      io_context.run();
+    }
+    dispatcher->terminate();
+  };
+
   "unix_domain_stream::client_async_request"_test = [] {
     std::cout << "TEST_CASE(unix_domain_stream::client_async_request)" << std::endl;
 
@@ -2326,8 +3346,8 @@ int main() {
             return;
           }
 
-          server->async_respond(peer_id, request_id, std::vector<uint8_t>{20});
-          server->async_respond(first_peer_id, first_request_id, std::vector<uint8_t>{10});
+          expect(server->async_respond(peer_id, request_id, std::vector<uint8_t>{20}));
+          expect(server->async_respond(first_peer_id, first_request_id, std::vector<uint8_t>{10}));
         },
     });
     server->async_start();
@@ -2354,14 +3374,14 @@ int main() {
     auto future2 = promise2.get_future();
 
     // Send two concurrent requests and complete them in reverse order.
-    client->async_request(std::vector<uint8_t>{1},
-                          [&promise1](const auto& error_code, auto response) {
-                            promise1.set_value({error_code, response});
-                          });
-    client->async_request(std::vector<uint8_t>{2},
-                          [&promise2](const auto& error_code, auto response) {
-                            promise2.set_value({error_code, response});
-                          });
+    expect(client->async_request(std::vector<uint8_t>{1},
+                                 [&promise1](const auto& error_code, auto response) {
+                                   promise1.set_value({error_code, response});
+                                 }));
+    expect(client->async_request(std::vector<uint8_t>{2},
+                                 [&promise2](const auto& error_code, auto response) {
+                                   promise2.set_value({error_code, response});
+                                 }));
 
     expect(future1.wait_for(std::chrono::milliseconds(3000)) == std::future_status::ready);
     expect(future2.wait_for(std::chrono::milliseconds(3000)) == std::future_status::ready);
@@ -2434,11 +3454,11 @@ int main() {
     auto future = promise.get_future();
 
     // The client-side per-request timeout should complete the callback.
-    client->async_request(std::vector<uint8_t>{1},
-                          std::chrono::milliseconds(100),
-                          [&promise](const auto& error_code, auto response) {
-                            promise.set_value({error_code, response});
-                          });
+    expect(client->async_request(std::vector<uint8_t>{1},
+                                 std::chrono::milliseconds(100),
+                                 [&promise](const auto& error_code, auto response) {
+                                   promise.set_value({error_code, response});
+                                 }));
 
     expect(future.wait_for(std::chrono::milliseconds(3000)) == std::future_status::ready);
 
@@ -2501,7 +3521,7 @@ int main() {
           server_bound = true;
         },
         .received = [&](auto peer_id, auto&& buffer) {
-          server->async_send(peer_id, *buffer);
+          expect(server->async_send(peer_id, *buffer));
         },
         .request_received = [&](auto, auto, auto&&) {
           ++server_request_received_count;
@@ -2534,11 +3554,11 @@ int main() {
     std::promise<async_request_test_result> promise;
     auto future = promise.get_future();
 
-    client->async_request(std::vector<uint8_t>{1},
-                          std::chrono::milliseconds(100),
-                          [&promise](const auto& error_code, auto response) {
-                            promise.set_value({error_code, response});
-                          });
+    expect(client->async_request(std::vector<uint8_t>{1},
+                                 std::chrono::milliseconds(100),
+                                 [&promise](const auto& error_code, auto response) {
+                                   promise.set_value({error_code, response});
+                                 }));
 
     expect(future.wait_for(std::chrono::milliseconds(3000)) == std::future_status::ready);
 
@@ -2554,7 +3574,7 @@ int main() {
     expect(client_closed_count.load() == 0_i);
     expect(client_connected_count.load() == 1_i);
 
-    client->async_send(std::vector<uint8_t>(8, 42));
+    expect(client->async_send(std::vector<uint8_t>(8, 42)));
     expect(wait_until([&] {
       return client_received_count.load() == 8_i;
     }));
@@ -2585,10 +3605,10 @@ int main() {
 
     // Without an active peer, async_request should fail immediately instead of
     // queueing the request for a future reconnect.
-    client->async_request(std::vector<uint8_t>{1},
-                          [&promise](const auto& error_code, auto response) {
-                            promise.set_value({error_code, response});
-                          });
+    expect(client->async_request(std::vector<uint8_t>{1},
+                                 [&promise](const auto& error_code, auto response) {
+                                   promise.set_value({error_code, response});
+                                 }));
 
     expect(future.wait_for(std::chrono::milliseconds(3000)) == std::future_status::ready);
 
@@ -2600,6 +3620,179 @@ int main() {
 
     dispatcher->terminate();
     dispatcher = nullptr;
+  };
+
+  "unix_domain_stream::async_request_moves_completion_through_async_queues"_test = [] {
+    using namespace pqrs::unix_domain_stream;
+    using namespace std::chrono_literals;
+
+    struct counted_completion {
+      std::atomic_size_t& copies;
+      pqrs::not_null_shared_ptr_t<std::promise<async_request_test_result>> result;
+
+      counted_completion(std::atomic_size_t& copies,
+                         pqrs::not_null_shared_ptr_t<std::promise<async_request_test_result>> result)
+          : copies(copies), result(std::move(result)) {}
+      counted_completion(counted_completion&&) = default;
+      counted_completion(const counted_completion& other) : copies(other.copies), result(other.result) {
+        ++copies;
+      }
+
+      void operator()(const asio::error_code& error, std::shared_ptr<std::vector<uint8_t>> data) const {
+        result->set_value({error, std::move(data)});
+      }
+    };
+
+    auto time_source = std::make_shared<pqrs::dispatcher::hardware_time_source>();
+    auto dispatcher = std::make_shared<pqrs::dispatcher::dispatcher>(time_source);
+    prepare_socket_file_path(server_socket_file_path);
+    auto options = make_options();
+    const std::vector<uint8_t> payload{42};
+    std::atomic_size_t copies = 0;
+    std::atomic<peer_id> connected_peer = 0;
+    test_server server(dispatcher, server_socket_file_path, options);
+    test_client client(dispatcher, server_socket_file_path, options);
+    auto server_subscription = server->connect({
+        .peer_connected = [&](auto peer, const auto&) {
+          connected_peer = peer;
+        },
+        .request_received = [&](auto peer, auto request, auto data) {
+          expect(server->async_respond(peer, request, *data));
+        },
+    });
+    auto client_subscription = client->connect({
+        .request_received = [&](auto request, auto data) {
+          expect(client->async_respond(request, *data));
+        },
+    });
+
+    for (bool connected : {false, true}) {
+      if (connected) {
+        server->async_start();
+        client->async_start();
+        if (!expect(wait_until([&] {
+              return connected_peer.load() != 0;
+            }))) {
+          break;
+        }
+      }
+
+      for (bool server_requests : {false, true}) {
+        auto promise = std::make_shared<std::promise<async_request_test_result>>();
+        auto result = promise->get_future();
+        async_request_callback callback = counted_completion(copies, promise);
+        if (server_requests) {
+          expect(server->async_request(connected_peer, payload, std::move(callback)));
+        } else {
+          expect(client->async_request(payload, std::move(callback)));
+        }
+
+        if (expect(result.wait_for(3s) == std::future_status::ready)) {
+          auto [error, data] = result.get();
+          if (connected) {
+            expect(!error);
+            expect(data && *data == payload);
+          } else {
+            expect(error == asio::error::not_connected);
+            expect(data == nullptr);
+          }
+        }
+      }
+    }
+    expect(copies.load() == 0_u);
+    client.reset();
+    server.reset();
+    dispatcher->terminate();
+  };
+
+  "unix_domain_stream::client_submissions_do_not_cross_a_reconnect"_test = [] {
+    using namespace pqrs::unix_domain_stream;
+    using namespace std::chrono_literals;
+
+    auto time_source = std::make_shared<pqrs::dispatcher::hardware_time_source>();
+    auto dispatcher = std::make_shared<pqrs::dispatcher::dispatcher>(time_source);
+    prepare_socket_file_path(server_socket_file_path);
+
+    std::atomic_size_t connected = 0;
+    size_t verifications = 0;
+    std::atomic_size_t old_messages = 0;
+    std::atomic_size_t new_messages = 0;
+    std::atomic_size_t old_requests = 0;
+    std::promise<void> io_blocked;
+    auto blocked = io_blocked.get_future();
+    std::promise<void> release_io;
+    auto released = release_io.get_future().share();
+    std::promise<asio::error_code> request_result;
+    auto completion = request_result.get_future();
+
+    test_server server(dispatcher, server_socket_file_path, make_options());
+    auto server_subscription = server->connect({
+        .received = [&](auto, auto data) {
+          if (*data == std::vector<uint8_t>{2}) {
+            ++new_messages;
+          } else {
+            ++old_messages;
+          }
+        },
+        .request_received = [&](auto, auto, auto) {
+          ++old_requests;
+        },
+    });
+    test_client client(dispatcher, server_socket_file_path, make_options(), [&](const auto&) {
+      if (++verifications == 2) {
+        // Hold I/O before verification can hand the new socket over to the client.
+        asio::post(impl::runtime_test_access::get_io_context(), [&] {
+          io_blocked.set_value();
+          released.wait();
+        });
+      }
+      return true;
+    });
+    auto client_subscription = client->connect({
+        .connected = [&](const auto&) {
+          ++connected;
+        },
+    });
+    server->async_start();
+    client->async_start();
+
+    bool reconnect_blocked = false;
+    if (expect(wait_until([&] {
+          return connected == 1;
+        }))) {
+      client->async_invalidate_connection();
+      reconnect_blocked = blocked.wait_for(3s) == std::future_status::ready;
+      expect(reconnect_blocked);
+      if (reconnect_blocked) {
+        // The socket handover is now ahead of the submissions on the I/O queue.
+        expect(wait_dispatcher_barrier(dispatcher));
+        expect(client->async_send({1}));
+        expect(client->async_request({1}, [&](const auto& error, auto) {
+          request_result.set_value(error);
+        }));
+      }
+    }
+    release_io.set_value();
+
+    if (reconnect_blocked) {
+      if (expect(completion.wait_for(3s) == std::future_status::ready)) {
+        expect(completion.get() == asio::error::not_connected);
+      }
+      expect(wait_until([&] {
+        return connected == 2;
+      }));
+      expect(client->async_send({2}));
+      expect(wait_until([&] {
+        return new_messages == 1;
+      }));
+      expect(old_messages.load() == 0_u);
+      expect(old_requests.load() == 0_u);
+    }
+
+    client.reset();
+    server.reset();
+    invoke_on_io_context([] {});
+    dispatcher->terminate();
   };
 
   "unix_domain_stream::client_reply_stays_on_request_connection"_test = [] {
@@ -2632,9 +3825,9 @@ int main() {
     auto start_request = [&](test_server& server, uint8_t data, auto& result) {
       return server->connect({
           .peer_connected = [server_ptr = server.operator->(), data, result_ptr = &result](auto id, const auto&) {
-            server_ptr->async_request(id, {data}, [result_ptr](const auto& error, auto response) {
+            expect(server_ptr->async_request(id, {data}, [result_ptr](const auto& error, auto response) {
               result_ptr->set_value({error, response});
-            });
+            }));
           },
       });
     };
@@ -2673,6 +3866,99 @@ int main() {
     }
   };
 
+  "unix_domain_stream::requests_expired_in_submission_queue_leave_connection_open"_test = [] {
+    using namespace pqrs::unix_domain_stream;
+    using namespace std::chrono_literals;
+
+    auto time_source = std::make_shared<pqrs::dispatcher::hardware_time_source>();
+    auto dispatcher = std::make_shared<pqrs::dispatcher::dispatcher>(time_source);
+    prepare_socket_file_path(server_socket_file_path);
+
+    std::atomic<peer_id> connected_peer = 0;
+    std::atomic_size_t client_connections = 0;
+    std::atomic_size_t late_requests = 0;
+    std::promise<async_request_test_result> client_result;
+    std::promise<async_request_test_result> server_result;
+    std::promise<async_request_test_result> followup_result;
+    auto client_completion = client_result.get_future();
+    auto server_completion = server_result.get_future();
+    auto followup_completion = followup_result.get_future();
+
+    test_server server(dispatcher, server_socket_file_path, make_options());
+    test_client client(dispatcher, server_socket_file_path, make_options());
+    auto server_subscription = server->connect({
+        .peer_connected = [&](auto id, const auto&) {
+          connected_peer = id;
+        },
+        .request_received = [&](auto id, auto request, auto data) {
+          if (*data == std::vector<uint8_t>{1}) {
+            ++late_requests;
+          }
+          expect(server->async_respond(id, request, *data));
+        },
+    });
+    auto client_subscription = client->connect({
+        .connected = [&](const auto&) {
+          ++client_connections;
+        },
+        .request_received = [&](auto request, auto data) {
+          if (*data == std::vector<uint8_t>{1}) {
+            ++late_requests;
+          }
+          expect(client->async_respond(request, *data));
+        },
+    });
+    server->async_start();
+    client->async_start();
+    if (expect(wait_until([&] {
+          return connected_peer != 0 && client_connections == 1;
+        }))) {
+      const auto id = connected_peer.load();
+      std::promise<void> io_blocked;
+      std::promise<void> release_io;
+      auto released = release_io.get_future();
+      asio::post(impl::runtime_test_access::get_io_context(), [&] {
+        io_blocked.set_value();
+        released.wait();
+      });
+      io_blocked.get_future().wait();
+
+      constexpr auto timeout = 25ms;
+      expect(client->async_request({1}, timeout, [&](const auto& error, auto data) {
+        client_result.set_value({error, data});
+      }));
+      expect(server->async_request(id, {1}, timeout, [&](const auto& error, auto data) {
+        server_result.set_value({error, data});
+      }));
+      std::this_thread::sleep_for(timeout + 25ms);
+      release_io.set_value();
+
+      for (auto* completion : {&client_completion, &server_completion}) {
+        if (expect(completion->wait_for(3s) == std::future_status::ready)) {
+          auto [error, data] = completion->get();
+          expect(error == asio::error::timed_out);
+          expect(data == nullptr);
+        }
+      }
+
+      expect(server->async_request(id, {42}, [&](const auto& error, auto data) {
+        followup_result.set_value({error, data});
+      }));
+      if (expect(followup_completion.wait_for(3s) == std::future_status::ready)) {
+        auto [error, data] = followup_completion.get();
+        expect(!error);
+        expect(data && *data == std::vector<uint8_t>{42});
+      }
+      expect(late_requests.load() == 0_u);
+      expect(client_connections.load() == 1_u);
+      expect(connected_peer.load() == id);
+    }
+
+    client.reset();
+    server.reset();
+    dispatcher->terminate();
+  };
+
   "unix_domain_stream::request_reply_beats_deadline_while_dispatcher_is_busy"_test = [] {
     using namespace pqrs::unix_domain_stream;
     using namespace std::chrono_literals;
@@ -2692,13 +3978,13 @@ int main() {
             peer_id = id;
           },
           .request_received = [&](auto id, auto request, auto payload) {
-            server->async_respond(id, request, *payload);
+            expect(server->async_respond(id, request, *payload));
           },
       });
       test_client client(client_dispatcher, server_socket_file_path, options);
       auto client_subscription = client->connect({
           .request_received = [&](auto request, auto payload) {
-            client->async_respond(request, *payload);
+            expect(client->async_respond(request, *payload));
           },
       });
       server->async_start();
@@ -2970,8 +4256,8 @@ int main() {
             return;
           }
 
-          client->async_respond(request, std::vector<uint8_t>{20});
-          client->async_respond(*first_request, std::vector<uint8_t>{10});
+          expect(client->async_respond(request, std::vector<uint8_t>{20}));
+          expect(client->async_respond(*first_request, std::vector<uint8_t>{10}));
         },
     });
     client->async_start();
@@ -2988,16 +4274,16 @@ int main() {
     auto future2 = promise2.get_future();
 
     // Send two concurrent server-side requests to the same peer.
-    server->async_request(connected_peer_id,
-                          std::vector<uint8_t>{1},
-                          [&promise1](const auto& error_code, auto response) {
-                            promise1.set_value({error_code, response});
-                          });
-    server->async_request(connected_peer_id,
-                          std::vector<uint8_t>{2},
-                          [&promise2](const auto& error_code, auto response) {
-                            promise2.set_value({error_code, response});
-                          });
+    expect(server->async_request(connected_peer_id,
+                                 std::vector<uint8_t>{1},
+                                 [&promise1](const auto& error_code, auto response) {
+                                   promise1.set_value({error_code, response});
+                                 }));
+    expect(server->async_request(connected_peer_id,
+                                 std::vector<uint8_t>{2},
+                                 [&promise2](const auto& error_code, auto response) {
+                                   promise2.set_value({error_code, response});
+                                 }));
 
     // Both callbacks should complete even though the responses arrive in reverse order.
     expect(future1.wait_for(std::chrono::milliseconds(3000)) == std::future_status::ready);
@@ -3099,11 +4385,11 @@ int main() {
     std::promise<async_request_test_result> promise;
     auto future = promise.get_future();
 
-    server->async_request(target_peer_id,
-                          std::vector<uint8_t>{1},
-                          [&promise](const auto& error_code, auto response) {
-                            promise.set_value({error_code, response});
-                          });
+    expect(server->async_request(target_peer_id,
+                                 std::vector<uint8_t>{1},
+                                 [&promise](const auto& error_code, auto response) {
+                                   promise.set_value({error_code, response});
+                                 }));
 
     expect(wait_until([&] {
       return target_request_received_count.load() == 1_i;
@@ -3197,12 +4483,12 @@ int main() {
     auto future = promise.get_future();
 
     // Send a server-side request, but do not respond from the client.
-    server->async_request(connected_peer_id,
-                          std::vector<uint8_t>{1},
-                          std::chrono::milliseconds(100),
-                          [&promise](const auto& error_code, auto response) {
-                            promise.set_value({error_code, response});
-                          });
+    expect(server->async_request(connected_peer_id,
+                                 std::vector<uint8_t>{1},
+                                 std::chrono::milliseconds(100),
+                                 [&promise](const auto& error_code, auto response) {
+                                   promise.set_value({error_code, response});
+                                 }));
 
     // The callback should complete when the request timeout expires.
     expect(future.wait_for(std::chrono::milliseconds(3000)) == std::future_status::ready);
@@ -3298,12 +4584,12 @@ int main() {
     std::promise<async_request_test_result> promise;
     auto future = promise.get_future();
 
-    server->async_request(connected_peer_id,
-                          std::vector<uint8_t>{1},
-                          std::chrono::milliseconds(100),
-                          [&promise](const auto& error_code, auto response) {
-                            promise.set_value({error_code, response});
-                          });
+    expect(server->async_request(connected_peer_id,
+                                 std::vector<uint8_t>{1},
+                                 std::chrono::milliseconds(100),
+                                 [&promise](const auto& error_code, auto response) {
+                                   promise.set_value({error_code, response});
+                                 }));
 
     expect(future.wait_for(std::chrono::milliseconds(3000)) == std::future_status::ready);
 
@@ -3318,7 +4604,7 @@ int main() {
     expect(wait_dispatcher_barrier(dispatcher));
     expect(client_closed_count.load() == 0_i);
 
-    client->async_send(std::vector<uint8_t>(8, 42));
+    expect(client->async_send(std::vector<uint8_t>(8, 42)));
     expect(wait_until([&] {
       return server_received_count.load() == 8_i;
     }));
@@ -3420,12 +4706,12 @@ int main() {
 
     // Send a server-side request to the target peer, but do not respond from
     // that peer so the request timeout path invalidates the connection.
-    server->async_request(target_peer_id,
-                          std::vector<uint8_t>{1},
-                          std::chrono::milliseconds(100),
-                          [&promise](const auto& error_code, auto response) {
-                            promise.set_value({error_code, response});
-                          });
+    expect(server->async_request(target_peer_id,
+                                 std::vector<uint8_t>{1},
+                                 std::chrono::milliseconds(100),
+                                 [&promise](const auto& error_code, auto response) {
+                                   promise.set_value({error_code, response});
+                                 }));
 
     expect(future.wait_for(std::chrono::milliseconds(3000)) == std::future_status::ready);
 
@@ -3439,7 +4725,7 @@ int main() {
     }));
     expect(other_client_closed_count.load() == 0_i);
 
-    other_client->async_send(std::vector<uint8_t>(8, 42));
+    expect(other_client->async_send(std::vector<uint8_t>(8, 42)));
     expect(wait_until([&] {
       return server_received_count.load() == 8_i;
     }));
@@ -3510,18 +4796,18 @@ int main() {
 
     // Send two pending requests to the same peer. The first request times out
     // quickly and invalidates the peer before the second request timeout expires.
-    server->async_request(connected_peer_id,
-                          std::vector<uint8_t>{1},
-                          std::chrono::milliseconds(100),
-                          [&promise1](const auto& error_code, auto response) {
-                            promise1.set_value({error_code, response});
-                          });
-    server->async_request(connected_peer_id,
-                          std::vector<uint8_t>{2},
-                          std::chrono::milliseconds(5000),
-                          [&promise2](const auto& error_code, auto response) {
-                            promise2.set_value({error_code, response});
-                          });
+    expect(server->async_request(connected_peer_id,
+                                 std::vector<uint8_t>{1},
+                                 std::chrono::milliseconds(100),
+                                 [&promise1](const auto& error_code, auto response) {
+                                   promise1.set_value({error_code, response});
+                                 }));
+    expect(server->async_request(connected_peer_id,
+                                 std::vector<uint8_t>{2},
+                                 std::chrono::milliseconds(5000),
+                                 [&promise2](const auto& error_code, auto response) {
+                                   promise2.set_value({error_code, response});
+                                 }));
 
     expect(wait_until([&] {
       return client_request_received_count.load() == 2_i;
@@ -3722,10 +5008,10 @@ int main() {
       // the peer has released its last shared owner.
       std::promise<asio::error_code> request_result;
       if (request_timeout) {
-        server->async_request(id, {1}, std::chrono::milliseconds(100),
-                              [&](const auto& error_code, auto) {
-                                request_result.set_value(error_code);
-                              });
+        expect(server->async_request(id, {1}, std::chrono::milliseconds(100),
+                                     [&](const auto& error_code, auto) {
+                                       request_result.set_value(error_code);
+                                     }));
       } else {
         server->async_close_peer(id);
       }
@@ -3882,11 +5168,11 @@ int main() {
     auto future = promise.get_future();
 
     // Send a server-side request and leave it pending.
-    server->async_request(connected_peer_id,
-                          std::vector<uint8_t>{1},
-                          [&promise](const auto& error_code, auto response) {
-                            promise.set_value({error_code, response});
-                          });
+    expect(server->async_request(connected_peer_id,
+                                 std::vector<uint8_t>{1},
+                                 [&promise](const auto& error_code, auto response) {
+                                   promise.set_value({error_code, response});
+                                 }));
 
     // Closing the peer locally after the request is pending should complete it.
     expect(wait_until([&] {
@@ -3962,11 +5248,11 @@ int main() {
     auto future = promise.get_future();
 
     // Send a server-side request and leave it pending on the client.
-    server->async_request(connected_peer_id,
-                          std::vector<uint8_t>{1},
-                          [&promise](const auto& error_code, auto response) {
-                            promise.set_value({error_code, response});
-                          });
+    expect(server->async_request(connected_peer_id,
+                                 std::vector<uint8_t>{1},
+                                 [&promise](const auto& error_code, auto response) {
+                                   promise.set_value({error_code, response});
+                                 }));
 
     // Close the remote peer after it has received the request but before it responds.
     expect(wait_until([&] {
@@ -4003,11 +5289,11 @@ int main() {
     std::promise<async_request_test_result> promise;
     auto future = promise.get_future();
 
-    server->async_request(1,
-                          std::vector<uint8_t>{1},
-                          [&promise](const auto& error_code, auto response) {
-                            promise.set_value({error_code, response});
-                          });
+    expect(server->async_request(1,
+                                 std::vector<uint8_t>{1},
+                                 [&promise](const auto& error_code, auto response) {
+                                   promise.set_value({error_code, response});
+                                 }));
 
     expect(future.wait_for(std::chrono::milliseconds(3000)) == std::future_status::ready);
 
@@ -4188,7 +5474,7 @@ int main() {
           server_bound = true;
         },
         .received = [&](auto peer_id, auto&& buffer) {
-          server->async_send(peer_id, *buffer);
+          expect(server->async_send(peer_id, *buffer));
         },
     });
     server->async_start();
@@ -4219,7 +5505,7 @@ int main() {
       return client_connected_count.load() >= 2_i;
     }));
 
-    client->async_send(std::vector<uint8_t>(8, 42));
+    expect(client->async_send(std::vector<uint8_t>(8, 42)));
 
     expect(wait_until([&] {
       return client_received_count.load() == 8_i;
@@ -4297,72 +5583,83 @@ int main() {
     dispatcher = nullptr;
   };
 
-  "unix_domain_stream::max_message_size"_test = [] {
-    std::cout << "TEST_CASE(unix_domain_stream::max_message_size)" << std::endl;
+  "unix_domain_stream::oversized_submissions_leave_the_connection_open"_test = [] {
+    using namespace pqrs::unix_domain_stream;
+    using namespace std::chrono_literals;
 
     auto time_source = std::make_shared<pqrs::dispatcher::hardware_time_source>();
     auto dispatcher = std::make_shared<pqrs::dispatcher::dispatcher>(time_source);
-
     prepare_socket_file_path(server_socket_file_path);
 
-    auto options = test_options(test_options::make_parameters(
-        {
-            .max_message_size = 8,
-            .max_send_queue_size = 128,
-            .write_timeout = std::chrono::milliseconds(1000),
-        },
-        {
-            .reconnect_interval = std::chrono::milliseconds(100),
-        },
-        {
-            .bind_retry_interval = std::chrono::milliseconds(100),
-        }));
-    std::atomic_bool server_bound = false;
-    std::atomic_bool error_occurred = false;
+    const common_options::parameters limits{.max_message_size = 8};
+    const std::vector<uint8_t> oversized(9, 1);
+    const std::vector<uint8_t> at_limit(8, 2);
+    std::atomic<peer_id> connected_peer = 0;
+    std::atomic_size_t client_connections = 0;
+    std::atomic_size_t server_connections = 0;
+    std::atomic_size_t rejected_completions = 0;
+    std::promise<async_request_test_result> client_result;
+    std::promise<async_request_test_result> server_result;
+    auto client_completion = client_result.get_future();
+    auto server_completion = server_result.get_future();
 
-    // Configure both peers with a small outgoing user data limit.
-    test_server server(dispatcher,
-                       server_socket_file_path,
-                       options);
+    test_server server(dispatcher, server_socket_file_path, server_options(limits));
+    test_client client(dispatcher, server_socket_file_path, client_options(limits));
     auto server_subscription = server->connect({
-        .bound = [&] {
-          server_bound = true;
+        .peer_connected = [&](auto id, const auto&) {
+          connected_peer = id;
+          ++server_connections;
+        },
+        .request_received = [&](auto id, auto request, auto data) {
+          expect(!server->async_respond(id, request, oversized));
+          expect(server->async_respond(id, request, *data));
+        },
+    });
+    auto client_subscription = client->connect({
+        .connected = [&](const auto&) {
+          ++client_connections;
+        },
+        .request_received = [&](auto request, auto data) {
+          expect(!client->async_respond(request, oversized));
+          expect(client->async_respond(request, *data));
         },
     });
     server->async_start();
-    expect(wait_until([&] {
-      return server_bound.load();
-    }));
-
-    std::atomic_bool client_connected = false;
-    test_client client(dispatcher,
-                       server_socket_file_path,
-                       options);
-    auto client_subscription = client->connect({
-        .connected = [&](auto&&) {
-          client_connected = true;
-        },
-        .error_occurred = [&](auto&& error_code) {
-          expect(error_code == asio::error::no_buffer_space);
-          error_occurred = true;
-        },
-    });
     client->async_start();
-    expect(wait_until([&] {
-      return client_connected.load();
-    }));
+    if (expect(wait_until([&] {
+          return connected_peer != 0 && client_connections == 1;
+        }))) {
+      const auto id = connected_peer.load();
+      auto rejected = [&](auto, auto) {
+        ++rejected_completions;
+      };
+      expect(!client->async_send(oversized));
+      expect(!server->async_send(id, oversized));
+      expect(!client->async_request(oversized, rejected));
+      expect(!server->async_request(id, oversized, rejected));
 
-    // Sending more than max_message_size should fail before data reaches the server.
-    client->async_send(std::vector<uint8_t>(9, 42));
+      expect(client->async_request(at_limit, [&](const auto& error, auto data) {
+        client_result.set_value({error, data});
+      }));
+      expect(server->async_request(id, at_limit, [&](const auto& error, auto data) {
+        server_result.set_value({error, data});
+      }));
+      for (auto* completion : {&client_completion, &server_completion}) {
+        if (expect(completion->wait_for(3s) == std::future_status::ready)) {
+          auto [error, data] = completion->get();
+          expect(!error);
+          expect(data && *data == at_limit);
+        }
+      }
+      expect(rejected_completions.load() == 0_u);
+      expect(client_connections.load() == 1_u);
+      expect(server_connections.load() == 1_u);
+      expect(connected_peer.load() == id);
+    }
 
-    expect(wait_until([&] {
-      return error_occurred.load();
-    }));
     client.reset();
     server.reset();
-
     dispatcher->terminate();
-    dispatcher = nullptr;
   };
 
   "unix_domain_stream::message_limit_handles_zero_and_size_max"_test = [] {
@@ -4386,7 +5683,7 @@ int main() {
             received.set_value(*data);
           },
           .request_received = [&](auto peer, auto request, auto data) {
-            server->async_respond(peer, request, *data);
+            expect(server->async_respond(peer, request, *data));
           },
       });
       server->async_start();
@@ -4714,7 +6011,7 @@ int main() {
           ++peer_connected_count;
         },
         .received = [&](auto peer_id, auto&& buffer) {
-          server->async_send(peer_id, *buffer);
+          expect(server->async_send(peer_id, *buffer));
         },
     });
     server->async_start();
@@ -4755,7 +6052,7 @@ int main() {
       return client_connected.load();
     }));
 
-    client->async_send(std::vector<uint8_t>(16, 42));
+    expect(client->async_send(std::vector<uint8_t>(16, 42)));
 
     expect(wait_until([&] {
       return client_received_count.load() == 16_i;
@@ -4984,6 +6281,23 @@ int main() {
         .expected_peer_closed_count = 5,
     });
     expect(invalid_argument_error_count.load() == 1_i);
+
+    // Control frames contain only the message type.
+    namespace protocol = pqrs::unix_domain_stream::impl::protocol;
+    size_t expected_peers = 5;
+    size_t expected_size_errors = 4;
+    for (auto type : {protocol::message_type::heartbeat,
+                      protocol::message_type::health_check,
+                      protocol::message_type::health_check_response}) {
+      ++expected_peers;
+      ++expected_size_errors;
+      send_malformed_frame({
+          .frame = make_raw_frame(protocol::type_size + 1, {std::to_underlying(type), 0}),
+          .expected_peer_connected_count = expected_peers,
+          .expected_peer_closed_count = expected_peers,
+      });
+      expect(message_size_error_count.load() == expected_size_errors);
+    }
     server.reset();
 
     dispatcher->terminate();
@@ -5102,7 +6416,7 @@ int main() {
         },
         .received = [&](auto peer_id, auto&& buffer) {
           server_received_count += buffer->size();
-          server->async_send(peer_id, *buffer);
+          expect(server->async_send(peer_id, *buffer));
         },
     });
     server->async_start();
@@ -5129,7 +6443,7 @@ int main() {
     // Let several heartbeat intervals pass before sending user data.
     std::this_thread::sleep_for(std::chrono::milliseconds(500));
 
-    client->async_send(std::vector<uint8_t>(16, 42));
+    expect(client->async_send(std::vector<uint8_t>(16, 42)));
 
     expect(wait_until([&] {
       return client_received_count.load() == 16_i;

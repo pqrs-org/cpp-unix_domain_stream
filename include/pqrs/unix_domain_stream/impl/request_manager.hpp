@@ -46,16 +46,17 @@ public:
     auto id = ++next_request_id_;
     not_null_shared_ptr_t<asio::steady_timer> timer(std::make_shared<asio::steady_timer>(io_ctx_));
     timer->expires_at(deadline);
-    timer->async_wait([this, peer_id_value, id, timeout_callback = std::move(timeout_callback)](const auto& error_code) {
+    timer->async_wait([this, peer_id_value, id](const auto& error_code) {
       // A successful timer completion may already be queued before cancellation.
-      if (!error_code && complete_for_peer(peer_id_value, id, asio::error::timed_out, nullptr) && timeout_callback) {
-        timeout_callback(id);
+      if (!error_code) {
+        expire_request(peer_id_value, id);
       }
     });
 
     pending_requests_[peer_id_value].emplace(id, pending_request{
                                                      .callback = std::move(request_callback),
                                                      .timer = timer,
+                                                     .timeout_callback = std::move(timeout_callback),
                                                  });
     return id;
   }
@@ -79,7 +80,17 @@ public:
                          std::span<const uint8_t> data,
                          Reserve reserve) {
     auto peer = pending_requests_.find(peer_id_value);
-    if (peer == pending_requests_.end() || !peer->second.contains(id)) {
+    if (peer == pending_requests_.end()) {
+      return;
+    }
+    auto request = peer->second.find(id);
+    if (request == peer->second.end()) {
+      return;
+    }
+
+    // The response handler can run before a timer that is already due.
+    if (asio_helper::time_point::now() >= request->second.timer->expiry()) {
+      expire_request(peer_id_value, id);
       return;
     }
 
@@ -109,28 +120,45 @@ private:
   struct pending_request final {
     async_request_callback callback;
     not_null_shared_ptr_t<asio::steady_timer> timer;
+    std::function<void(request_id)> timeout_callback;
   };
   using peer_requests = std::unordered_map<request_id, pending_request>;
 
-  bool complete_for_peer(std::optional<peer_id> peer_id_value,
+  peer_requests::node_type take_request(std::optional<peer_id> peer_id_value, request_id id) {
+    auto peer = pending_requests_.find(peer_id_value);
+    if (peer == pending_requests_.end()) {
+      return {};
+    }
+
+    auto node = peer->second.extract(id);
+    if (peer->second.empty()) {
+      pending_requests_.erase(peer);
+    }
+    return node;
+  }
+
+  void complete_for_peer(std::optional<peer_id> peer_id_value,
                          request_id id,
                          const asio::error_code& error_code,
                          std::shared_ptr<std::vector<uint8_t>> data,
                          std::shared_ptr<const void> reservation = {}) {
-    auto peer = pending_requests_.find(peer_id_value);
-    if (peer == pending_requests_.end()) {
-      return false;
+    if (auto node = take_request(peer_id_value, id); !node.empty()) {
+      complete_request(std::move(node.mapped()), error_code, std::move(data), std::move(reservation));
+    }
+  }
+
+  void expire_request(std::optional<peer_id> peer_id_value, request_id id) {
+    auto node = take_request(peer_id_value, id);
+    if (node.empty()) {
+      return;
     }
 
-    auto node = peer->second.extract(id);
-    if (node.empty()) {
-      return false;
+    auto& request = node.mapped();
+    auto timeout_callback = std::move(request.timeout_callback);
+    complete_request(std::move(request), asio::error::timed_out, nullptr);
+    if (timeout_callback) {
+      timeout_callback(id);
     }
-    if (peer->second.empty()) {
-      pending_requests_.erase(peer);
-    }
-    complete_request(std::move(node.mapped()), error_code, std::move(data), std::move(reservation));
-    return true;
   }
 
   void complete_requests(peer_requests& requests, const asio::error_code& error_code) {

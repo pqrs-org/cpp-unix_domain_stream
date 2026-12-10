@@ -546,10 +546,11 @@ int main() {
     std::cout << "TEST_CASE(unix_domain_stream::request_manager_ignores_completed_request_timeout)" << std::endl;
 
     enum class completion { response,
+                            late_response,
                             peer_closed,
                             stopped,
                             timeout };
-    for (auto mode : {completion::response, completion::peer_closed, completion::stopped, completion::timeout}) {
+    for (auto mode : {completion::response, completion::late_response, completion::peer_closed, completion::stopped, completion::timeout}) {
       auto time_source = std::make_shared<pqrs::dispatcher::hardware_time_source>();
       auto dispatcher = std::make_shared<pqrs::dispatcher::dispatcher>(time_source);
       pqrs::dispatcher::extra::dispatcher_client owner(dispatcher);
@@ -569,6 +570,12 @@ int main() {
         switch (mode) {
           case completion::response:
             requests.complete(1, id, {}, nullptr);
+            break;
+          case completion::late_response:
+            requests.complete_response(1, id, {}, [] {
+              expect(false) << "a late response must not reserve a delivery slot";
+              return std::shared_ptr<const void>{};
+            });
             break;
           case completion::peer_closed:
             requests.complete_peer(1, asio::error::connection_reset);
@@ -596,7 +603,7 @@ int main() {
                                                                       : mode == completion::stopped       ? asio::error::make_error_code(asio::error::operation_aborted)
                                                                                                           : asio::error::make_error_code(asio::error::timed_out);
       expect(result == expected);
-      expect(timeout_actions == (mode == completion::timeout ? 1u : 0u));
+      expect(timeout_actions == ((mode == completion::timeout || mode == completion::late_response) ? 1u : 0u));
       owner.detach_from_dispatcher();
       dispatcher->terminate();
     }
@@ -835,6 +842,9 @@ int main() {
       return queue.post(io_context, data, [&](const auto&) {
         ++processed;
       },
+                        [] {
+                          return false;
+                        },
                         [&] {
                           ++congested;
                         });
@@ -864,7 +874,7 @@ int main() {
       auto dispatcher = std::make_shared<pqrs::dispatcher::dispatcher>(time_source);
       prepare_socket_file_path(server_socket_file_path);
 
-      const common_options::parameters limits{.max_pending_send_count = 1, .max_pending_send_bytes = 2};
+      const common_options::parameters limits{.max_pending_send_count = 2, .max_pending_send_bytes = 2};
       server_options server_parameters(server_congested ? limits : common_options::parameters{});
       client_options client_parameters(server_congested ? common_options::parameters{} : limits,
                                        {.reconnect_interval = 100ms});
@@ -968,6 +978,7 @@ int main() {
       expect(request({3}, [&](const auto&, auto) {
                ++rejected_completions;
              }) == submission_result::retryable);
+      // An empty payload still fits the queue, but the peer is closing.
       for (int i = 0; i < 4; ++i) {
         expect(send({}) == submission_result::retryable);
       }
@@ -992,6 +1003,45 @@ int main() {
     }
   };
 
+  "unix_domain_stream::receive_delivery_reservations_span_peers_and_disconnects"_test = [] {
+    using namespace pqrs::unix_domain_stream;
+    auto source = std::make_shared<pqrs::dispatcher::hardware_time_source>();
+    auto dispatcher = std::make_shared<pqrs::dispatcher::dispatcher>(source);
+    asio::io_context io_context;
+    common_options options({.max_total_pending_receive_count = 2});
+    pqrs::not_null_shared_ptr_t<std::atomic_size_t> total = std::make_shared<std::atomic_size_t>(0);
+
+    auto make_peer = [&] {
+      return std::make_shared<impl::peer>(dispatcher, asio::local::stream_protocol::socket(io_context), options, total);
+    };
+
+    std::shared_ptr<const void> held;
+    {
+      auto first = make_peer();
+      held = first->reserve_receive_slot();
+      expect(static_cast<bool>(held));
+      first->async_close();
+      io_context.run();
+    }
+    {
+      auto second = make_peer();
+      auto third = make_peer();
+      auto second_delivery = second->reserve_receive_slot();
+      expect(static_cast<bool>(second_delivery));
+      expect(!third->reserve_receive_slot());
+
+      held.reset();
+      expect(static_cast<bool>(third->reserve_receive_slot()));
+
+      second->async_close();
+      third->async_close();
+      io_context.restart();
+      io_context.run();
+    }
+    expect(total->load() == 0_u);
+    dispatcher->terminate();
+  };
+
   "unix_domain_stream::receive_delivery_is_bounded_while_dispatcher_is_blocked"_test = [] {
     using namespace pqrs::unix_domain_stream;
     using namespace std::chrono_literals;
@@ -1003,7 +1053,10 @@ int main() {
       auto receiver_dispatcher = server_receives ? server_dispatcher : client_dispatcher;
       prepare_socket_file_path(server_socket_file_path);
 
-      const common_options::parameters limits{.max_pending_receive_count = 2};
+      // Exercise the total limit on the server and the per-peer limit on the client.
+      const common_options::parameters limits = server_receives
+                                                    ? common_options::parameters{.max_total_pending_receive_count = 2}
+                                                    : common_options::parameters{.max_pending_receive_count = 2};
       auto options = make_options();
       auto server_parameters = server_receives ? server_options(limits) : options.server;
       auto client_parameters = server_receives ? options.client : client_options(limits);
@@ -3369,6 +3422,7 @@ int main() {
     prepare_socket_file_path(server_socket_file_path);
 
     auto options = make_options();
+    options.client.common_parameters.request_timeout = std::chrono::milliseconds(100);
     std::atomic_bool server_bound = false;
     std::atomic_size_t client_connected_count = 0;
     std::atomic_size_t client_closed_count = 0;
@@ -3412,7 +3466,6 @@ int main() {
 
     // The client-side per-request timeout should complete the callback.
     expect(client->async_request(std::vector<uint8_t>{1},
-                                 std::chrono::milliseconds(100),
                                  [&promise](const auto& error_code, auto response) {
                                    promise.set_value({error_code, response});
                                  }) == submission_result::accepted);
@@ -4377,6 +4430,7 @@ int main() {
     prepare_socket_file_path(server_socket_file_path);
 
     auto options = make_options();
+    options.server.common_parameters.request_timeout = std::chrono::milliseconds(100);
     std::atomic_bool server_bound = false;
     std::atomic_bool client_connected = false;
     std::atomic_size_t client_closed_count = 0;
@@ -4429,7 +4483,6 @@ int main() {
     // Send a server-side request, but do not respond from the client.
     expect(server->async_request(connected_peer_id,
                                  std::vector<uint8_t>{1},
-                                 std::chrono::milliseconds(100),
                                  [&promise](const auto& error_code, auto response) {
                                    promise.set_value({error_code, response});
                                  }) == submission_result::accepted);

@@ -6,6 +6,7 @@
 
 #include <chrono>
 #include <cstddef>
+#include <optional>
 
 namespace pqrs::unix_domain_stream {
 
@@ -23,10 +24,11 @@ namespace impl {
 
 struct common_options {
   struct parameters final {
-    // Maximum application payload size in bytes. Oversized outgoing submissions return false.
+    // Maximum application payload size in bytes.
+    // Oversized outgoing submissions return submission_result::permanent_failure.
     size_t max_message_size{32 * 1024};
 
-    // Maximum number of unsent frames kept in the per-peer write queue.
+    // Maximum number of frames queued or being written per connection.
     // Saturation closes the connection with asio::error::no_buffer_space.
     size_t max_send_queue_size{1024};
 
@@ -62,6 +64,15 @@ struct common_options {
     // Saturation closes the connection with asio::error::no_buffer_space.
     // A queue slot is released after delivery to the dispatcher callback finishes.
     size_t max_pending_receive_count{1024};
+
+    // Per client or server, bound the same deliveries across all peers,
+    // including deliveries queued before a disconnect. Saturation closes only
+    // the peer whose delivery exceeds the limit with asio::error::no_buffer_space.
+    size_t max_total_pending_receive_count{4096};
+
+    // Default deadline from request submission through response receipt.
+    // An explicit async_request timeout takes precedence. nullopt uses read_timeout.
+    std::optional<std::chrono::milliseconds> request_timeout{};
   };
 
   common_options() = default;

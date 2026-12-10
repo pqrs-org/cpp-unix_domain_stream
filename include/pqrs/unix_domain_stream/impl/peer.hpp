@@ -29,19 +29,23 @@ private:
 
   class receive_reservation final {
   public:
-    explicit receive_reservation(not_null_shared_ptr_t<std::atomic_size_t> count)
-        : count_(std::move(count)) {
-      ++*count_;
+    receive_reservation(const not_null_shared_ptr_t<std::atomic_size_t>& peer_count,
+                        const not_null_shared_ptr_t<std::atomic_size_t>& total_count)
+        : peer_count_(peer_count), total_count_(total_count) {
+      ++*peer_count_;
+      ++*total_count_;
     }
 
     receive_reservation(const receive_reservation&) = delete;
 
     ~receive_reservation() {
-      --*count_;
+      --*peer_count_;
+      --*total_count_;
     }
 
   private:
-    const not_null_shared_ptr_t<std::atomic_size_t> count_;
+    const not_null_shared_ptr_t<std::atomic_size_t> peer_count_;
+    const not_null_shared_ptr_t<std::atomic_size_t> total_count_;
   };
 
 public:
@@ -70,10 +74,12 @@ public:
 
   peer(std::weak_ptr<dispatcher::dispatcher> weak_dispatcher,
        asio::local::stream_protocol::socket socket,
-       const common_options& options)
+       const common_options& options,
+       const not_null_shared_ptr_t<std::atomic_size_t>& total_pending_receive_count = std::make_shared<std::atomic_size_t>(0))
       : dispatcher_client(weak_dispatcher),
         socket_(std::move(socket)),
-        options_(options) {
+        options_(options),
+        total_pending_receive_count_(total_pending_receive_count) {
     dispatcher_client_constructor_exception_guard_.initialize();
   }
 
@@ -90,12 +96,13 @@ public:
   // Only the I/O thread reserves capacity. The last queued delivery releases
   // it even when the dispatcher has stopped and the callback is discarded.
   [[nodiscard]] std::shared_ptr<const void> reserve_receive_slot() {
-    if (pending_receive_count_->load() >= options_.common_parameters.max_pending_receive_count) {
+    if (pending_receive_count_->load() >= options_.common_parameters.max_pending_receive_count ||
+        total_pending_receive_count_->load() >= options_.common_parameters.max_total_pending_receive_count) {
       handle_error(asio::error::no_buffer_space);
       return {};
     }
 
-    return std::make_shared<receive_reservation>(pending_receive_count_);
+    return std::make_shared<receive_reservation>(pending_receive_count_, total_pending_receive_count_);
   }
 
   void stop_notifications() noexcept {
@@ -153,6 +160,10 @@ public:
       send_queue_congested_ = false;
       throw;
     }
+  }
+
+  [[nodiscard]] bool send_queue_congested() const noexcept {
+    return send_queue_congested_.load();
   }
 
   [[nodiscard]] bool closed_on_executor() const noexcept {
@@ -562,6 +573,7 @@ private:
   std::array<uint8_t, protocol::header_size> read_header_;
   std::vector<uint8_t> read_body_;
   bool reading_body_{false};
+  const not_null_shared_ptr_t<std::atomic_size_t> total_pending_receive_count_;
   const not_null_shared_ptr_t<std::atomic_size_t> pending_receive_count_{std::make_shared<std::atomic_size_t>(0)};
   std::deque<queued_frame> write_queue_;
   std::optional<std::vector<uint8_t>> writing_frame_;

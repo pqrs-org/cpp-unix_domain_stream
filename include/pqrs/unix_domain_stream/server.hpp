@@ -154,7 +154,7 @@ public:
                                   async_request_callback callback) {
     return async_request(id,
                          data,
-                         options_.common_parameters.read_timeout,
+                         options_.common_parameters.request_timeout.value_or(options_.common_parameters.read_timeout),
                          std::move(callback));
   }
 
@@ -228,7 +228,8 @@ private:
     }
 
     auto target = find_submission_target(id);
-    if (auto peer = target.lock(); !peer || peer->closed_on_executor()) {
+    auto peer = target.lock();
+    if (!peer || peer->closed_on_executor()) {
       return submission_result::permanent_failure;
     }
     return send_submissions_.post(
@@ -243,10 +244,11 @@ private:
             function(*self, peer, data);
           }
         },
-        [target] {
-          if (auto peer = target.lock()) {
-            peer->async_send_queue_congested();
-          }
+        [&] {
+          return peer->send_queue_congested();
+        },
+        [&] {
+          peer->async_send_queue_congested();
         });
   }
 
@@ -427,7 +429,8 @@ private:
     auto id = ++next_peer_id_;
     not_null_shared_ptr_t<impl::peer> p(std::make_shared<impl::peer>(weak_dispatcher_,
                                                                      std::move(socket),
-                                                                     options_));
+                                                                     options_,
+                                                                     pending_receive_count_));
     peers_.emplace(id,
                    p);
     auto weak_self = weak_from_this();
@@ -650,7 +653,8 @@ private:
 
                 not_null_shared_ptr_t<impl::peer> p(std::make_shared<impl::peer>(self->weak_dispatcher_,
                                                                                  std::move(*socket),
-                                                                                 self->options_));
+                                                                                 self->options_,
+                                                                                 self->pending_receive_count_));
                 self->socket_path_health_check_peer_ = p;
                 auto weak_self = self->weak_from_this();
 
@@ -810,6 +814,7 @@ private:
   asio::io_context& io_ctx_{runtime::get_io_context()};
   send_submission_queue send_submissions_{options_.common_parameters.max_pending_send_count,
                                           options_.common_parameters.max_pending_send_bytes};
+  const not_null_shared_ptr_t<std::atomic_size_t> pending_receive_count_{std::make_shared<std::atomic_size_t>(0)};
   request_manager request_manager_{io_ctx_, *this, options_.common_parameters.max_pending_request_count};
   std::unique_ptr<asio::local::stream_protocol::acceptor> acceptor_;
   uint64_t acceptor_generation_{0};

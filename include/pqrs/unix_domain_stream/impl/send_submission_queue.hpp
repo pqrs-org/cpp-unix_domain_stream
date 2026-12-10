@@ -53,21 +53,22 @@ public:
   }
 
   // Callers must check fits before posting.
-  template <typename Function, typename OnCongestion>
-  submission_result post(asio::io_context& io_context, const std::vector<uint8_t>& data, Function function, OnCongestion on_congestion) {
-    bool congested;
+  template <typename Function, typename IsPeerCongested, typename OnCongestion>
+  submission_result post(asio::io_context& io_context, const std::vector<uint8_t>& data,
+                         Function function, IsPeerCongested is_peer_congested, OnCongestion on_congestion) {
     {
       std::lock_guard lock(usage_->mutex);
-      congested = usage_->count >= max_count_ || data.size() > max_bytes_ - usage_->bytes;
-      if (!congested) {
-        ++usage_->count;
-        usage_->bytes += data.size();
+      if (is_peer_congested()) {
+        return submission_result::retryable;
       }
-    }
-
-    if (congested) {
-      on_congestion();
-      return submission_result::retryable;
+      if (usage_->count >= max_count_ || data.size() > max_bytes_ - usage_->bytes) {
+        // Mark the affected peer before another submission can reserve space.
+        // on_congestion posts the close without waiting for the socket executor.
+        on_congestion();
+        return submission_result::retryable;
+      }
+      ++usage_->count;
+      usage_->bytes += data.size();
     }
 
     // If copying the payload or posting throws, the reservation is released.

@@ -175,7 +175,7 @@ public:
   submission_result async_request(const std::vector<uint8_t>& data,
                                   async_request_callback callback) {
     return async_request(data,
-                         options_.common_parameters.read_timeout,
+                         options_.common_parameters.request_timeout.value_or(options_.common_parameters.read_timeout),
                          std::move(callback));
   }
 
@@ -242,9 +242,10 @@ private:
           }
         },
         [&] {
-          if (auto peer = target.lock()) {
-            peer->async_send_queue_congested();
-          }
+          return current->send_queue_congested();
+        },
+        [&] {
+          current->async_send_queue_congested();
         });
   }
 
@@ -416,7 +417,8 @@ private:
 
     not_null_shared_ptr_t<impl::peer> p(std::make_shared<impl::peer>(weak_dispatcher_,
                                                                      std::move(*socket),
-                                                                     options_));
+                                                                     options_,
+                                                                     pending_receive_count_));
     auto weak_self = weak_from_this();
     auto weak_p = make_weak(p);
 
@@ -642,6 +644,7 @@ private:
   asio::io_context& io_ctx_{runtime::get_io_context()};
   send_submission_queue send_submissions_{options_.common_parameters.max_pending_send_count,
                                           options_.common_parameters.max_pending_send_bytes};
+  const not_null_shared_ptr_t<std::atomic_size_t> pending_receive_count_{std::make_shared<std::atomic_size_t>(0)};
   request_manager request_manager_{io_ctx_, *this, options_.common_parameters.max_pending_request_count};
 
   // Keeps the current async_connect attempt alive and lets stop/invalidate

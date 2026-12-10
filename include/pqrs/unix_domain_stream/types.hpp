@@ -17,8 +17,8 @@ namespace pqrs::unix_domain_stream {
 enum class submission_result {
   accepted,
   // A client send or request has no active connection, or pending
-  // submissions leave too little room for a send or request. Retry after
-  // reconnecting, using the new peer ID on a server.
+  // submissions have filled the queue or triggered a pending disconnect.
+  // Retry after reconnecting, using the new peer ID on a server.
   retryable,
 
   // Examples include a payload above the message or frame limit, a payload

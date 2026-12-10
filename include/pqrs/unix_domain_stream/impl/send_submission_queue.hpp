@@ -49,7 +49,7 @@ public:
       : max_count_(max_count), max_bytes_(max_bytes) {}
 
   [[nodiscard]] bool fits(size_t bytes) const noexcept {
-    return max_count_ != 0 && bytes <= max_bytes_;
+    return bytes <= max_bytes_;
   }
 
   // Callers must check fits before posting.

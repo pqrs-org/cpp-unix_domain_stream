@@ -37,8 +37,7 @@ public:
                                 async_request_callback request_callback,
                                 std::function<void(request_id)> timeout_callback = nullptr) {
     auto existing = pending_requests_.find(peer_id_value);
-    if (max_pending_count_ == 0 ||
-        (existing != pending_requests_.end() && existing->second.size() >= max_pending_count_)) {
+    if (existing != pending_requests_.end() && existing->second.size() >= max_pending_count_) {
       deliver(std::move(request_callback), asio::error::no_buffer_space, nullptr);
       return std::nullopt;
     }

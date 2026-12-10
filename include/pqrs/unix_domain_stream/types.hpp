@@ -22,10 +22,8 @@ enum class submission_result {
   retryable,
 
   // Examples include a payload above the message or frame limit, a payload
-  // too large for an empty submission queue, or a request when
-  // max_pending_request_count is zero. An unavailable server-side peer ID
-  // and a reply whose original connection is unavailable or congested are
-  // also permanent failures for that submission.
+  // too large for an empty submission queue, an unavailable server-side peer
+  // ID, or a reply whose original connection is unavailable or congested.
   permanent_failure,
 };
 

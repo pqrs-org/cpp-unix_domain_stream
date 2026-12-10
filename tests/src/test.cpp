@@ -197,8 +197,8 @@ test_options make_options() {
   return test_options(
       test_options::make_parameters(
           {
-              .max_send_queue_size = 128,
               .write_timeout = std::chrono::milliseconds(1000),
+              .max_send_queue_size = 128,
           },
           {
               .reconnect_interval = std::chrono::milliseconds(100),
@@ -732,12 +732,11 @@ int main() {
 
     pqrs::unix_domain_stream::common_options::parameters common_parameters{
         .max_message_size = 123,
-        .max_send_queue_size = 456,
         .heartbeat_interval = std::chrono::milliseconds(456),
         .heartbeat_timeout = std::chrono::milliseconds(567),
         .read_timeout = std::chrono::milliseconds(678),
         .write_timeout = std::chrono::milliseconds(890),
-        .invalidate_connection_on_request_error = false,
+        .max_send_queue_size = 456,
     };
 
     // Ensure every client initialization parameter is copied into client_options as-is.
@@ -753,8 +752,8 @@ int main() {
     expect(client_options.common_parameters.heartbeat_interval == std::chrono::milliseconds(456));
     expect(client_options.common_parameters.heartbeat_timeout == std::chrono::milliseconds(567));
     expect(client_options.common_parameters.read_timeout == std::chrono::milliseconds(678));
+    expect(client_options.common_parameters.request_timeout == std::chrono::seconds(5));
     expect(client_options.common_parameters.write_timeout == std::chrono::milliseconds(890));
-    expect(client_options.common_parameters.invalidate_connection_on_request_error == false);
 
     // Ensure every server initialization parameter is copied into server_options as-is.
     pqrs::unix_domain_stream::server_options server_options(
@@ -773,8 +772,67 @@ int main() {
     expect(server_options.common_parameters.heartbeat_interval == std::chrono::milliseconds(456));
     expect(server_options.common_parameters.heartbeat_timeout == std::chrono::milliseconds(567));
     expect(server_options.common_parameters.read_timeout == std::chrono::milliseconds(678));
+    expect(server_options.common_parameters.request_timeout == std::chrono::seconds(5));
     expect(server_options.common_parameters.write_timeout == std::chrono::milliseconds(890));
-    expect(server_options.common_parameters.invalidate_connection_on_request_error == false);
+  };
+
+  "unix_domain_stream::queue_limits_and_timeouts_must_be_positive"_test = [] {
+    using namespace pqrs::unix_domain_stream;
+    using namespace std::chrono_literals;
+    auto time_source = std::make_shared<pqrs::dispatcher::hardware_time_source>();
+    auto dispatcher = std::make_shared<pqrs::dispatcher::dispatcher>(time_source);
+
+    for (auto limit : {&common_options::parameters::max_send_queue_size,
+                       &common_options::parameters::max_pending_send_count,
+                       &common_options::parameters::max_pending_request_count,
+                       &common_options::parameters::max_pending_receive_count,
+                       &common_options::parameters::max_total_pending_receive_count}) {
+      common_options::parameters parameters;
+      parameters.*limit = 0;
+      expect(!client_options(parameters).validate());
+      expect(!server_options(parameters).validate());
+      expect(throws<std::invalid_argument>([&] {
+        client connection(dispatcher, server_socket_file_path, client_options(parameters));
+      }));
+      expect(throws<std::invalid_argument>([&] {
+        server listener(dispatcher, server_socket_file_path, server_options(parameters));
+      }));
+
+      parameters.*limit = 1;
+      expect(client_options(parameters).validate());
+      expect(server_options(parameters).validate());
+    }
+
+    for (auto timeout : {&common_options::parameters::heartbeat_timeout,
+                         &common_options::parameters::read_timeout,
+                         &common_options::parameters::write_timeout,
+                         &common_options::parameters::request_timeout}) {
+      common_options::parameters parameters;
+      for (auto invalid : {0ms, -1ms}) {
+        parameters.*timeout = invalid;
+        expect(!client_options(parameters).validate());
+        expect(!server_options(parameters).validate());
+        expect(throws<std::invalid_argument>([&] {
+          client connection(dispatcher, server_socket_file_path, client_options(parameters));
+        }));
+        expect(throws<std::invalid_argument>([&] {
+          server listener(dispatcher, server_socket_file_path, server_options(parameters));
+        }));
+      }
+      parameters.*timeout = 1ms;
+      expect(client_options(parameters).validate());
+      expect(server_options(parameters).validate());
+    }
+
+    for (auto invalid : {0ms, -1ms}) {
+      server_options options({}, {.socket_path_health_check_timeout = invalid});
+      expect(!options.validate());
+      expect(throws<std::invalid_argument>([&] {
+        server listener(dispatcher, server_socket_file_path, options);
+      }));
+    }
+    expect(server_options({}, {.socket_path_health_check_timeout = 1ms}).validate());
+    dispatcher->terminate();
   };
 
   "unix_domain_stream::empty_request_completion_is_rejected"_test = [] {
@@ -852,6 +910,10 @@ int main() {
 
     expect(queue.fits(4));
     expect(!queue.fits(5));
+
+    pqrs::unix_domain_stream::impl::send_submission_queue empty_payloads_only(1, 0);
+    expect(empty_payloads_only.fits(0));
+    expect(!empty_payloads_only.fits(1));
     expect(post({1, 2, 3, 4}) == submission_result::accepted);
     expect(post({5}) == submission_result::retryable);
     expect(post({}) == submission_result::accepted);
@@ -2177,9 +2239,9 @@ int main() {
     auto options = test_options(test_options::make_parameters(
         {
             .max_message_size = payload_size,
-            .max_send_queue_size = send_count_per_peer + 1,
             .read_timeout = std::chrono::milliseconds(3000),
             .write_timeout = std::chrono::milliseconds(3000),
+            .max_send_queue_size = send_count_per_peer + 1,
         },
         {
             .reconnect_interval = std::chrono::milliseconds(100),
@@ -2342,8 +2404,8 @@ int main() {
     // the already accepted socket, not the server's rebind recovery path.
     auto options = test_options(test_options::make_parameters(
         {
-            .max_send_queue_size = 128,
             .write_timeout = std::chrono::milliseconds(1000),
+            .max_send_queue_size = 128,
         },
         {
             .reconnect_interval = std::chrono::milliseconds(100),
@@ -2747,9 +2809,9 @@ int main() {
 
     auto options = test_options(test_options::make_parameters(
         {
-            .max_send_queue_size = 128,
             .read_timeout = std::chrono::milliseconds(1000),
             .write_timeout = std::chrono::milliseconds(1000),
+            .max_send_queue_size = 128,
         },
         {
             .reconnect_interval = std::chrono::milliseconds(100),
@@ -3294,9 +3356,7 @@ int main() {
     }
     expect(error == asio::error::would_block || error == asio::error::try_again);
 
-    common_options options({
-        .invalidate_connection_on_request_error = false,
-    });
+    common_options options;
     auto connection = std::make_shared<peer>(dispatcher, std::move(socket), options);
     asio::post(io_context, [&] {
       connection->send({10});
@@ -3493,8 +3553,8 @@ int main() {
     dispatcher = nullptr;
   };
 
-  "unix_domain_stream::client_async_request_timeout_keeps_connection_when_configured"_test = [] {
-    std::cout << "TEST_CASE(unix_domain_stream::client_async_request_timeout_keeps_connection_when_configured)" << std::endl;
+  "unix_domain_stream::client_async_request_timeout_restores_communication_after_reconnect"_test = [] {
+    std::cout << "TEST_CASE(unix_domain_stream::client_async_request_timeout_restores_communication_after_reconnect)" << std::endl;
 
     auto time_source = std::make_shared<pqrs::dispatcher::hardware_time_source>();
     auto dispatcher = std::make_shared<pqrs::dispatcher::dispatcher>(time_source);
@@ -3503,9 +3563,8 @@ int main() {
 
     auto parameters = test_options::make_parameters(
         {
-            .max_send_queue_size = 128,
             .write_timeout = std::chrono::milliseconds(1000),
-            .invalidate_connection_on_request_error = false,
+            .max_send_queue_size = 128,
         },
         {
             .reconnect_interval = std::chrono::milliseconds(100),
@@ -3577,12 +3636,9 @@ int main() {
     expect(response == nullptr);
     expect(server_request_received_count.load() == 1_i);
 
-    // With invalidate_connection_on_request_error disabled, only the request
-    // fails; the underlying stream must remain connected and usable.
-    std::this_thread::sleep_for(std::chrono::milliseconds(300));
-    expect(wait_dispatcher_barrier(dispatcher));
-    expect(client_closed_count.load() == 0_i);
-    expect(client_connected_count.load() == 1_i);
+    expect(wait_until([&] {
+      return client_closed_count.load() == 1 && client_connected_count.load() == 2;
+    }));
 
     expect(client->async_send(std::vector<uint8_t>(8, 42)) == submission_result::accepted);
     expect(wait_until([&] {
@@ -3830,6 +3886,7 @@ int main() {
     auto first_ready = first_handle.wait_for(std::chrono::seconds(3)) == std::future_status::ready;
     expect(first_ready);
     if (!first_ready) {
+      dispatcher->terminate();
       return;
     }
     auto stale_request = first_handle.get();
@@ -3842,6 +3899,7 @@ int main() {
     auto second_ready = second_handle.wait_for(std::chrono::seconds(3)) == std::future_status::ready;
     expect(second_ready);
     if (!second_ready) {
+      dispatcher->terminate();
       return;
     }
     auto current_request = second_handle.get();
@@ -3856,6 +3914,11 @@ int main() {
       expect(!error);
       expect(response && *response == std::vector<uint8_t>{20});
     }
+
+    client.reset();
+    second_server.reset();
+    first_server.reset();
+    dispatcher->terminate();
   };
 
   "unix_domain_stream::requests_expired_in_submission_queue_close_connection"_test = [] {
@@ -3876,8 +3939,6 @@ int main() {
       auto followup_completion = followup_result.get_future();
 
       auto options = make_options();
-      options.server.common_parameters.invalidate_connection_on_request_error = false;
-      options.client.common_parameters.invalidate_connection_on_request_error = false;
       test_server server(dispatcher, server_socket_file_path, options);
       test_client client(dispatcher, server_socket_file_path, options);
       auto server_subscription = server->connect({
@@ -4506,8 +4567,8 @@ int main() {
     dispatcher = nullptr;
   };
 
-  "unix_domain_stream::server_async_request_timeout_keeps_connection_when_configured"_test = [] {
-    std::cout << "TEST_CASE(unix_domain_stream::server_async_request_timeout_keeps_connection_when_configured)" << std::endl;
+  "unix_domain_stream::server_async_request_timeout_restores_communication_after_reconnect"_test = [] {
+    std::cout << "TEST_CASE(unix_domain_stream::server_async_request_timeout_restores_communication_after_reconnect)" << std::endl;
 
     auto time_source = std::make_shared<pqrs::dispatcher::hardware_time_source>();
     auto dispatcher = std::make_shared<pqrs::dispatcher::dispatcher>(time_source);
@@ -4516,9 +4577,8 @@ int main() {
 
     auto parameters = test_options::make_parameters(
         {
-            .max_send_queue_size = 128,
             .write_timeout = std::chrono::milliseconds(1000),
-            .invalidate_connection_on_request_error = false,
+            .max_send_queue_size = 128,
         },
         {
             .reconnect_interval = std::chrono::milliseconds(100),
@@ -4530,7 +4590,7 @@ int main() {
     auto options = test_options(parameters);
 
     std::atomic_bool server_bound = false;
-    std::atomic_bool client_connected = false;
+    std::atomic_size_t client_connected_count = 0;
     std::atomic_size_t client_closed_count = 0;
     std::atomic_size_t client_request_received_count = 0;
     std::atomic_size_t server_received_count = 0;
@@ -4561,7 +4621,7 @@ int main() {
                        options);
     auto client_subscription = client->connect({
         .connected = [&](auto&&) {
-          client_connected = true;
+          ++client_connected_count;
         },
         .closed = [&] {
           ++client_closed_count;
@@ -4572,7 +4632,7 @@ int main() {
     });
     client->async_start();
     expect(wait_until([&] {
-      return client_connected.load();
+      return client_connected_count.load() == 1;
     }));
     expect(wait_until([&] {
       return connected_peer_id.load() != 0_i;
@@ -4595,11 +4655,9 @@ int main() {
     expect(response == nullptr);
     expect(client_request_received_count.load() == 1_i);
 
-    // With invalidate_connection_on_request_error disabled, only the request
-    // fails; the underlying stream must remain connected and usable.
-    std::this_thread::sleep_for(std::chrono::milliseconds(300));
-    expect(wait_dispatcher_barrier(dispatcher));
-    expect(client_closed_count.load() == 0_i);
+    expect(wait_until([&] {
+      return client_closed_count.load() == 1 && client_connected_count.load() == 2;
+    }));
 
     expect(client->async_send(std::vector<uint8_t>(8, 42)) == submission_result::accepted);
     expect(wait_until([&] {
@@ -5960,8 +6018,8 @@ int main() {
 
     auto options = test_options(test_options::make_parameters(
         {
-            .max_send_queue_size = 128,
             .write_timeout = std::chrono::milliseconds(1000),
+            .max_send_queue_size = 128,
         },
         {
             .reconnect_interval = std::chrono::milliseconds(100),
@@ -6062,9 +6120,9 @@ int main() {
 
     auto options = test_options(test_options::make_parameters(
         {
-            .max_send_queue_size = 128,
             .read_timeout = std::chrono::milliseconds(200),
             .write_timeout = std::chrono::milliseconds(1000),
+            .max_send_queue_size = 128,
         },
         {
             .reconnect_interval = std::chrono::milliseconds(100),
@@ -6132,9 +6190,9 @@ int main() {
     auto options = test_options(test_options::make_parameters(
         {
             .max_message_size = 8,
-            .max_send_queue_size = 128,
             .read_timeout = std::chrono::milliseconds(1000),
             .write_timeout = std::chrono::milliseconds(1000),
+            .max_send_queue_size = 128,
         },
         {
             .reconnect_interval = std::chrono::milliseconds(100),
@@ -6300,11 +6358,11 @@ int main() {
 
     auto options = test_options(test_options::make_parameters(
         {
-            .max_send_queue_size = 128,
             .heartbeat_interval = std::chrono::milliseconds(1000),
             .heartbeat_timeout = std::chrono::milliseconds(300),
             .read_timeout = std::chrono::milliseconds(1000),
             .write_timeout = std::chrono::milliseconds(1000),
+            .max_send_queue_size = 128,
         },
         {
             .reconnect_interval = std::chrono::milliseconds(100),
@@ -6375,10 +6433,10 @@ int main() {
 
     auto options = test_options(test_options::make_parameters(
         {
-            .max_send_queue_size = 128,
             .heartbeat_interval = std::chrono::milliseconds(50),
             .heartbeat_timeout = std::chrono::milliseconds(300),
             .write_timeout = std::chrono::milliseconds(1000),
+            .max_send_queue_size = 128,
         },
         {
             .reconnect_interval = std::chrono::milliseconds(100),

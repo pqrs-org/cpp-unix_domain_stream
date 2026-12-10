@@ -91,7 +91,11 @@ public:
         socket_file_path_(socket_file_path),
         options_(options),
         verify_peer_(require_peer_verifier(verify_peer)) {
-    dispatcher_client_constructor_exception_guard_.initialize();
+    dispatcher_client_constructor_exception_guard_.initialize([&] {
+      if (!options_.validate()) {
+        throw std::invalid_argument("invalid Unix domain stream options");
+      }
+    });
   }
 
   ~client_state() override {
@@ -175,7 +179,7 @@ public:
   submission_result async_request(const std::vector<uint8_t>& data,
                                   async_request_callback callback) {
     return async_request(data,
-                         options_.common_parameters.request_timeout.value_or(options_.common_parameters.read_timeout),
+                         options_.common_parameters.request_timeout,
                          std::move(callback));
   }
 
@@ -184,10 +188,6 @@ public:
                                   async_request_callback callback) {
     if (!callback) {
       throw std::invalid_argument("async_request requires a completion handler");
-    }
-
-    if (options_.common_parameters.max_pending_request_count == 0) {
-      return submission_result::permanent_failure;
     }
 
     return submit(
@@ -605,7 +605,7 @@ private:
                                    [this, weak_peer = std::weak_ptr(peer), notification_token = notification_scope_.capture()](auto id) {
                                      if (auto peer = weak_peer.lock(); peer && peer->request_waits_to_write(id)) {
                                        peer->handle_error(asio::error::timed_out);
-                                     } else if (options_.common_parameters.invalidate_connection_on_request_error) {
+                                     } else {
                                        if (close_peer(asio::error::connection_reset)) {
                                          notification_scope_.enqueue(
                                              notification_token,
@@ -688,6 +688,7 @@ public:
 
   // An explicitly supplied verifier must be callable. Empty verifiers throw std::invalid_argument.
   // Returning false or throwing from the verifier rejects the peer.
+  // Invalid options throw std::invalid_argument. See options.hpp for valid values.
   client(std::weak_ptr<dispatcher::dispatcher> weak_dispatcher,
          const std::filesystem::path& socket_file_path,
          const client_options& options = {},
@@ -739,8 +740,8 @@ public:
   // An empty completion handler throws std::invalid_argument. Rejected
   // submissions do not call the handler. An accepted request whose peer is
   // no longer available completes with asio::error::not_connected.
-  // The deadline includes time spent waiting to send. Expiry before the write
-  // starts completes with asio::error::timed_out and closes the connection.
+  // The deadline includes time spent waiting to send. Expiry completes the
+  // request with asio::error::timed_out and closes the connection.
   [[nodiscard]] submission_result async_request(const std::vector<uint8_t>& data,
                                                 async_request_callback callback) const {
     return state_->async_request(data,

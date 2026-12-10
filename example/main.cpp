@@ -143,9 +143,18 @@ public:
   }
 
 private:
-  static void report_submission(std::string_view operation, bool accepted) {
-    if (!accepted) {
-      std::cerr << operation << " rejected by the local send limits" << std::endl;
+  static void report_submission(std::string_view operation, pqrs::unix_domain_stream::submission_result result) {
+    using pqrs::unix_domain_stream::submission_result;
+
+    switch (result) {
+      case submission_result::accepted:
+        break;
+      case submission_result::retryable:
+        std::cerr << operation << " can be retried after reconnecting" << std::endl;
+        break;
+      case submission_result::permanent_failure:
+        std::cerr << operation << " was permanently rejected" << std::endl;
+        break;
     }
   }
 

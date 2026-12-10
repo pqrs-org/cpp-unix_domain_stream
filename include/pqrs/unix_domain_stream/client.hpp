@@ -148,7 +148,7 @@ public:
     });
   }
 
-  bool async_send(const std::vector<uint8_t>& data) {
+  submission_result async_send(const std::vector<uint8_t>& data) {
     return submit(
         data, protocol::type_size,
         [](client_state&, const auto& peer, const auto& data) {
@@ -158,9 +158,9 @@ public:
         });
   }
 
-  bool async_respond(const client_request& request,
-                     const std::vector<uint8_t>& data) {
-    return submit(
+  submission_result async_respond(const client_request& request,
+                                  const std::vector<uint8_t>& data) {
+    const auto result = submit(
         data, protocol::request_body_prefix_size,
         [id = request.id()](client_state&, const auto& peer, const auto& data) {
           if (peer) {
@@ -168,20 +168,26 @@ public:
           }
         },
         &request);
+    // The request handle cannot be used after reconnecting.
+    return result == submission_result::retryable ? submission_result::permanent_failure : result;
   }
 
-  bool async_request(const std::vector<uint8_t>& data,
-                     async_request_callback callback) {
+  submission_result async_request(const std::vector<uint8_t>& data,
+                                  async_request_callback callback) {
     return async_request(data,
                          options_.common_parameters.read_timeout,
                          std::move(callback));
   }
 
-  bool async_request(const std::vector<uint8_t>& data,
-                     std::chrono::milliseconds timeout,
-                     async_request_callback callback) {
+  submission_result async_request(const std::vector<uint8_t>& data,
+                                  std::chrono::milliseconds timeout,
+                                  async_request_callback callback) {
     if (!callback) {
       throw std::invalid_argument("async_request requires a completion handler");
+    }
+
+    if (options_.common_parameters.max_pending_request_count == 0) {
+      return submission_result::permanent_failure;
     }
 
     return submit(
@@ -205,20 +211,25 @@ private:
   friend class client_test_access;
 
   template <typename Function>
-  bool submit(const std::vector<uint8_t>& data, size_t body_prefix_size, Function function, const client_request* request = nullptr) {
-    if (!protocol::fits_outgoing_payload(data.size(), options_.common_parameters.max_message_size, body_prefix_size)) {
-      return false;
+  submission_result submit(const std::vector<uint8_t>& data, size_t body_prefix_size, Function function, const client_request* request = nullptr) {
+    if (!protocol::fits_outgoing_payload(data.size(), options_.common_parameters.max_message_size, body_prefix_size) ||
+        !send_submissions_.fits(data.size())) {
+      return submission_result::permanent_failure;
     }
 
-    std::weak_ptr<peer> target;
+    std::shared_ptr<peer> current;
     {
       std::lock_guard lock(peer_mutex_);
-      target = peer_;
+      current = peer_;
     }
-    if (request && target.lock() != request->peer_.lock()) {
-      target.reset();
+    if (request && current != request->peer_.lock()) {
+      return submission_result::permanent_failure;
+    }
+    if (!current || current->closed_on_executor()) {
+      return submission_result::retryable;
     }
 
+    auto target = std::weak_ptr(current);
     return send_submissions_.post(
         io_ctx_, data,
         [weak_self = weak_from_this(), target, function = std::move(function)](const auto& data) mutable {
@@ -580,14 +591,19 @@ private:
       enqueue_to_dispatcher([callback = std::move(callback), error] {
         callback(error, nullptr);
       });
+      if (error == asio::error::timed_out) {
+        peer->handle_error(error);
+      }
       return;
     }
 
     auto id = request_manager_.add(std::nullopt,
                                    deadline,
                                    std::move(callback),
-                                   [this, weak_peer = std::weak_ptr(peer), notification_token = notification_scope_.capture()] {
-                                     if (options_.common_parameters.invalidate_connection_on_request_error) {
+                                   [this, weak_peer = std::weak_ptr(peer), notification_token = notification_scope_.capture()](auto id) {
+                                     if (auto peer = weak_peer.lock(); peer && peer->request_waits_to_write(id)) {
+                                       peer->handle_error(asio::error::timed_out);
+                                     } else if (options_.common_parameters.invalidate_connection_on_request_error) {
                                        if (close_peer(asio::error::connection_reset)) {
                                          notification_scope_.enqueue(
                                              notification_token,
@@ -596,13 +612,13 @@ private:
                                                self->schedule_reconnect();
                                              });
                                        }
-                                     } else if (auto peer = weak_peer.lock()) {
-                                       peer->discard_expired_requests();
                                      }
                                    });
 
     if (id) {
       peer->send_request(*id, data, deadline);
+    } else {
+      peer->handle_error(asio::error::no_buffer_space);
     }
   }
 
@@ -698,44 +714,39 @@ public:
     state_->async_invalidate_connection();
   }
 
-  // async_send, async_respond, and async_request return true when the local
-  // submission queue accepts the operation. See max_pending_send_count and
-  // max_pending_send_bytes for its limits. Payloads above max_message_size or
-  // the protocol frame size limit, and submissions that cannot fit even in an
-  // empty queue, return false and leave the connection open.
-  // If pending submissions fill the queue, rejection closes the affected
-  // connection with asio::error::no_buffer_space. The client retries at
-  // reconnect_interval.
-  // A send targets the connection active at submission time and is discarded
-  // if that connection is unavailable when the I/O thread processes it.
-  [[nodiscard]] bool async_send(const std::vector<uint8_t>& data) const {
+  // An accepted operation entered the local submission queue. If there is
+  // no connection, or pending submissions fill the queue, send and request
+  // can be retried after connected. Congestion closes the affected connection
+  // with asio::error::no_buffer_space. Payloads above the message or frame
+  // limit, or too large for an empty queue, are permanently rejected.
+  // A send queued on a connection that closes before I/O is discarded.
+  [[nodiscard]] submission_result async_send(const std::vector<uint8_t>& data) const {
     return state_->async_send(data);
   }
 
   // Pass the request handle from request_received. It identifies the connection
   // that received the request and can be retained for a later response.
-  // A queued reply is discarded if that connection is no longer current.
-  [[nodiscard]] bool async_respond(const request& request,
-                                   const std::vector<uint8_t>& data) const {
+  // A rejected reply cannot be retried after reconnecting. A queued reply
+  // is discarded if its connection is no longer current.
+  [[nodiscard]] submission_result async_respond(const request& request,
+                                                const std::vector<uint8_t>& data) const {
     return state_->async_respond(request, data);
   }
 
-  // An empty completion handler throws std::invalid_argument. If this returns
-  // false, the completion handler is never called.
-  // If the connection active at submission time is unavailable when the I/O
-  // thread processes the request, completion reports asio::error::not_connected.
-  // The timeout includes time spent in the submission queue. If the deadline
-  // has already passed when the I/O thread is ready to send, completion reports
-  // asio::error::timed_out on the dispatcher and the connection stays open.
-  [[nodiscard]] bool async_request(const std::vector<uint8_t>& data,
-                                   async_request_callback callback) const {
+  // An empty completion handler throws std::invalid_argument. Rejected
+  // submissions do not call the handler. An accepted request whose peer is
+  // no longer available completes with asio::error::not_connected.
+  // The deadline includes time spent waiting to send. Expiry before the write
+  // starts completes with asio::error::timed_out and closes the connection.
+  [[nodiscard]] submission_result async_request(const std::vector<uint8_t>& data,
+                                                async_request_callback callback) const {
     return state_->async_request(data,
                                  std::move(callback));
   }
 
-  [[nodiscard]] bool async_request(const std::vector<uint8_t>& data,
-                                   std::chrono::milliseconds timeout,
-                                   async_request_callback callback) const {
+  [[nodiscard]] submission_result async_request(const std::vector<uint8_t>& data,
+                                                std::chrono::milliseconds timeout,
+                                                async_request_callback callback) const {
     return state_->async_request(data,
                                  timeout,
                                  std::move(callback));

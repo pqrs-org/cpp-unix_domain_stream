@@ -4,6 +4,7 @@
 // Distributed under the Boost Software License, Version 1.0.
 // (See https://www.boost.org/LICENSE_1_0.txt)
 
+#include "../types.hpp"
 #include "asio_helper.hpp"
 #include <cstddef>
 #include <cstdint>
@@ -47,13 +48,13 @@ public:
   send_submission_queue(size_t max_count, size_t max_bytes)
       : max_count_(max_count), max_bytes_(max_bytes) {}
 
-  template <typename Function, typename OnCongestion>
-  bool post(asio::io_context& io_context, const std::vector<uint8_t>& data, Function function, OnCongestion on_congestion) {
-    // Reconnecting cannot help if this payload would fail with an empty queue.
-    if (max_count_ == 0 || data.size() > max_bytes_) {
-      return false;
-    }
+  [[nodiscard]] bool fits(size_t bytes) const noexcept {
+    return max_count_ != 0 && bytes <= max_bytes_;
+  }
 
+  // Callers must check fits before posting.
+  template <typename Function, typename OnCongestion>
+  submission_result post(asio::io_context& io_context, const std::vector<uint8_t>& data, Function function, OnCongestion on_congestion) {
     bool congested;
     {
       std::lock_guard lock(usage_->mutex);
@@ -66,7 +67,7 @@ public:
 
     if (congested) {
       on_congestion();
-      return false;
+      return submission_result::retryable;
     }
 
     // If copying the payload or posting throws, the reservation is released.
@@ -75,7 +76,7 @@ public:
                [reserved = std::move(reserved), data, function = std::move(function)] mutable {
                  function(data);
                });
-    return true;
+    return submission_result::accepted;
   }
 
 private:

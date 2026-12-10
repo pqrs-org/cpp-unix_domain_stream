@@ -43,11 +43,8 @@ struct common_options {
     // Maximum time allowed for one async write operation.
     std::chrono::milliseconds write_timeout{5000};
 
-    // Whether request failures such as timeout should invalidate the current
-    // connection. This is useful for request/response protocols where a failed
-    // request means the stream state is no longer trustworthy.
-    // When disabled, timed-out requests still in the peer's write queue are
-    // removed. A frame already being written may finish to preserve framing.
+    // Whether a request timeout closes the connection after its write starts.
+    // A request that expires while waiting to be written always closes it.
     bool invalidate_connection_on_request_error{true};
 
     // Per client or server, limit the send, response and request payloads
@@ -57,8 +54,8 @@ struct common_options {
     size_t max_pending_send_bytes{64 * 1024 * 1024};
 
     // Per connection, limit outgoing requests awaiting completion.
-    // At capacity, new requests complete with asio::error::try_again and the
-    // connection stays open. A zero limit rejects every request at this stage.
+    // At capacity, the new request completes with asio::error::no_buffer_space
+    // and the connection closes. A zero limit disables outgoing requests.
     size_t max_pending_request_count{128};
 
     // Per connection, bound received messages, requests, and matched replies waiting for dispatch.

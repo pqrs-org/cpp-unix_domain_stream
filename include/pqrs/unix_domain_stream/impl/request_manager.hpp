@@ -31,15 +31,15 @@ public:
         max_pending_count_(max_pending_count) {
   }
 
-  // Return the request ID to send, or complete with try_again at capacity.
+  // Return the request ID to send, or complete with no_buffer_space at capacity.
   std::optional<request_id> add(std::optional<peer_id> peer_id_value,
                                 asio::steady_timer::time_point deadline,
                                 async_request_callback request_callback,
-                                std::function<void()> timeout_callback = nullptr) {
+                                std::function<void(request_id)> timeout_callback = nullptr) {
     auto existing = pending_requests_.find(peer_id_value);
     if (max_pending_count_ == 0 ||
         (existing != pending_requests_.end() && existing->second.size() >= max_pending_count_)) {
-      deliver(std::move(request_callback), asio::error::try_again, nullptr);
+      deliver(std::move(request_callback), asio::error::no_buffer_space, nullptr);
       return std::nullopt;
     }
 
@@ -49,7 +49,7 @@ public:
     timer->async_wait([this, peer_id_value, id, timeout_callback = std::move(timeout_callback)](const auto& error_code) {
       // A successful timer completion may already be queued before cancellation.
       if (!error_code && complete_for_peer(peer_id_value, id, asio::error::timed_out, nullptr) && timeout_callback) {
-        timeout_callback();
+        timeout_callback(id);
       }
     });
 

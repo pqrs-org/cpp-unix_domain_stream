@@ -9,6 +9,7 @@
 #include "handler_signal.hpp"
 #include "operation_deadline.hpp"
 #include "protocol.hpp"
+#include <algorithm>
 #include <atomic>
 #include <deque>
 #include <functional>
@@ -124,6 +125,19 @@ public:
         });
   }
 
+  // Called on the socket executor.
+  void handle_error(const asio::error_code& error_code) {
+    if (!socket_.is_open() || error_code == asio::error::operation_aborted) {
+      return;
+    }
+
+    enqueue_to_dispatcher([this, error_code] {
+      notifications_.emit(&handlers::error_occurred, error_code);
+    });
+
+    close(error_code);
+  }
+
   // Called by submitting threads. Rejections must not add an unbounded
   // number of close operations to an already congested executor.
   void async_send_queue_congested() {
@@ -139,6 +153,10 @@ public:
       send_queue_congested_ = false;
       throw;
     }
+  }
+
+  [[nodiscard]] bool closed_on_executor() const noexcept {
+    return closed_on_executor_.load();
   }
 
   // Called on the socket executor by the client or server.
@@ -160,14 +178,13 @@ public:
     push_frame([&] {
       return protocol::make_request_frame(request_id, data);
     },
-               data.size(), protocol::request_body_prefix_size, deadline);
+               data.size(), protocol::request_body_prefix_size, deadline, request_id);
   }
 
-  // The active write can already have emitted part of its frame.
-  void discard_expired_requests() {
-    const auto now = asio_helper::time_point::now();
-    std::erase_if(write_queue_, [now](const auto& frame) {
-      return frame.expired(now);
+  // Called on the socket executor.
+  [[nodiscard]] bool request_waits_to_write(uint64_t request_id) const {
+    return std::ranges::any_of(write_queue_, [request_id](const auto& frame) {
+      return frame.request_id == request_id;
     });
   }
 
@@ -191,6 +208,7 @@ private:
   struct queued_frame final {
     std::vector<uint8_t> bytes;
     std::optional<asio::steady_timer::time_point> deadline;
+    std::optional<uint64_t> request_id;
 
     [[nodiscard]] bool expired(asio::steady_timer::time_point now) const noexcept {
       return deadline && now >= *deadline;
@@ -432,7 +450,8 @@ private:
   void push_frame(MakeFrame make_frame,
                   size_t payload_size = 0,
                   size_t body_prefix_size = protocol::type_size,
-                  std::optional<asio::steady_timer::time_point> deadline = std::nullopt) {
+                  std::optional<asio::steady_timer::time_point> deadline = std::nullopt,
+                  std::optional<uint64_t> request_id = std::nullopt) {
     if (!socket_.is_open()) {
       return;
     }
@@ -443,7 +462,7 @@ private:
       return;
     }
 
-    write_queue_.push_back({.bytes = make_frame(), .deadline = deadline});
+    write_queue_.push_back({.bytes = make_frame(), .deadline = deadline, .request_id = request_id});
     write();
   }
 
@@ -453,15 +472,15 @@ private:
       return;
     }
 
-    const auto now = asio_helper::time_point::now();
-    while (!write_queue_.empty() && write_queue_.front().expired(now)) {
-      write_queue_.pop_front();
-    }
-
     if (write_queue_.empty()) {
       if (close_after_write_) {
         close();
       }
+      return;
+    }
+
+    if (write_queue_.front().expired(asio_helper::time_point::now())) {
+      handle_error(asio::error::timed_out);
       return;
     }
 
@@ -486,19 +505,6 @@ private:
 
           self->write();
         });
-  }
-
-  // This method is executed in `io_ctx_thread_`.
-  void handle_error(const asio::error_code& error_code) {
-    if (!socket_.is_open() || error_code == asio::error::operation_aborted) {
-      return;
-    }
-
-    enqueue_to_dispatcher([this, error_code] {
-      notifications_.emit(&handlers::error_occurred, error_code);
-    });
-
-    close(error_code);
   }
 
   // This method is executed in `io_ctx_thread_`.

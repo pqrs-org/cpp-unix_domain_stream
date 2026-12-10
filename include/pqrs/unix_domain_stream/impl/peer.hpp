@@ -5,6 +5,7 @@
 // (See https://www.boost.org/LICENSE_1_0.txt)
 
 #include "../options.hpp"
+#include "../types.hpp"
 #include "asio_helper.hpp"
 #include "handler_signal.hpp"
 #include "operation_deadline.hpp"
@@ -63,7 +64,7 @@ public:
     std::function<void()> health_check_response_received{};
     std::function<void(const asio::error_code&)> transport_closed{};
     std::function<void(const asio::error_code&)> error_occurred{};
-    std::function<void()> closed{};
+    std::function<void(const asio::error_code&)> closed{};
   };
 
   void set_handlers(handlers&& callbacks) {
@@ -120,14 +121,29 @@ public:
         });
   }
 
-  // The completion runs on the socket executor after the socket is closed.
-  void async_close(std::function<void()> completion = nullptr) {
+  struct session_state final {
+    const session_id id{make_session_id()};
+    // Read and written only on the client dispatcher.
+    bool announced{false};
+  };
+
+  [[nodiscard]] session_id get_session_id() const noexcept {
+    return session_->id;
+  }
+
+  [[nodiscard]] std::shared_ptr<session_state> get_session_state() const noexcept {
+    return session_.get();
+  }
+
+  // The completion runs on the socket executor with the first close reason.
+  void async_close(std::function<void(const asio::error_code&)> completion = nullptr,
+                   const asio::error_code& reason = asio::error::connection_reset) {
     asio::post(
         socket_.get_executor(),
-        [self = shared_from_this(), completion = std::move(completion)] {
-          self->close();
+        [self = shared_from_this(), completion = std::move(completion), reason] {
+          self->close(reason);
           if (completion) {
-            completion();
+            completion(*self->close_reason_);
           }
         });
   }
@@ -521,6 +537,9 @@ private:
   // This method is executed in `io_ctx_thread_`.
   void close(const asio::error_code& request_error = asio::error::connection_reset) {
     const auto socket_was_open = socket_.is_open();
+    if (!close_reason_) {
+      close_reason_ = request_error;
+    }
 
     // Cancel the timers even if the socket has already been closed.
     // Otherwise, the io_context can remain alive until a timer such as the
@@ -530,8 +549,8 @@ private:
 
     if (socket_was_open) {
       notifications_.emit(&handlers::transport_closed, request_error);
-      enqueue_to_dispatcher([this] {
-        notifications_.emit(&handlers::closed);
+      enqueue_to_dispatcher([this, request_error] {
+        notifications_.emit(&handlers::closed, request_error);
       });
     }
   }
@@ -557,12 +576,14 @@ private:
     }
   }
 
+  const not_null_shared_ptr_t<session_state> session_{std::make_shared<session_state>()};
   asio::local::stream_protocol::socket socket_;
   common_options options_;
   const asio::any_io_executor executor_{socket_.get_executor()};
 
   std::atomic_bool closed_on_executor_{false};
   std::atomic_bool send_queue_congested_{false};
+  std::optional<asio::error_code> close_reason_;
   bool ready_{false};
   bool close_after_write_{false};
   operation_deadline ready_deadline_{socket_.get_executor()};

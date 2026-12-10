@@ -4,10 +4,13 @@
 // Distributed under the Boost Software License, Version 1.0.
 // (See https://www.boost.org/LICENSE_1_0.txt)
 
+#include <atomic>
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <system_error>
+#include <utility>
 #include <vector>
 
 namespace pqrs::unix_domain_stream {
@@ -29,7 +32,41 @@ enum class submission_result {
 
 using peer_id = uint64_t;
 using request_id = uint64_t;
+using session_id = uint64_t;
+
+struct session_context final {
+  session_id session;
+  // The server's peer ID. A client has only one active session.
+  std::optional<peer_id> peer;
+};
+
+struct request_completion_context final {
+  // The ID of the session ending with this failure, if applicable.
+  // Correlate it with session_ended for a session reported by session_started.
+  // Submission rejection is returned directly and has no completion context.
+  std::optional<session_id> ended_session;
+};
+
+using async_request_callback_with_context = std::function<void(const std::error_code&,
+                                                               std::shared_ptr<std::vector<uint8_t>>,
+                                                               request_completion_context)>;
 using async_request_callback = std::function<void(const std::error_code&,
                                                   std::shared_ptr<std::vector<uint8_t>>)>;
+
+namespace impl {
+inline session_id make_session_id() noexcept {
+  static std::atomic<session_id> next{0};
+  return ++next;
+}
+
+inline async_request_callback_with_context with_context(async_request_callback callback) {
+  if (!callback) {
+    return {};
+  }
+  return [callback = std::move(callback)](const auto& error, auto data, request_completion_context) {
+    callback(error, std::move(data));
+  };
+}
+} // namespace impl
 
 } // namespace pqrs::unix_domain_stream

@@ -36,9 +36,18 @@ public:
                                 asio::steady_timer::time_point deadline,
                                 async_request_callback request_callback,
                                 std::function<void(request_id)> timeout_callback = nullptr) {
+    return add_with_context(peer_id_value, deadline, with_context(std::move(request_callback)),
+                            std::move(timeout_callback), std::nullopt);
+  }
+
+  std::optional<request_id> add_with_context(std::optional<peer_id> peer_id_value,
+                                             asio::steady_timer::time_point deadline,
+                                             async_request_callback_with_context request_callback,
+                                             std::function<void(request_id)> timeout_callback,
+                                             std::optional<session_id> session) {
     auto existing = pending_requests_.find(peer_id_value);
     if (existing != pending_requests_.end() && existing->second.size() >= max_pending_count_) {
-      deliver(std::move(request_callback), asio::error::no_buffer_space, nullptr);
+      deliver(std::move(request_callback), asio::error::no_buffer_space, nullptr, {.ended_session = session});
       return std::nullopt;
     }
 
@@ -56,6 +65,7 @@ public:
                                                      .callback = std::move(request_callback),
                                                      .timer = timer,
                                                      .timeout_callback = std::move(timeout_callback),
+                                                     .session = session,
                                                  });
     return id;
   }
@@ -117,9 +127,10 @@ public:
 
 private:
   struct pending_request final {
-    async_request_callback callback;
+    async_request_callback_with_context callback;
     not_null_shared_ptr_t<asio::steady_timer> timer;
     std::function<void(request_id)> timeout_callback;
+    std::optional<session_id> session;
   };
   using peer_requests = std::unordered_map<request_id, pending_request>;
 
@@ -154,7 +165,10 @@ private:
 
     auto& request = node.mapped();
     auto timeout_callback = std::move(request.timeout_callback);
-    complete_request(std::move(request), asio::error::timed_out, nullptr);
+    const request_completion_context context{
+        .ended_session = timeout_callback ? request.session : std::nullopt,
+    };
+    complete_request(std::move(request), asio::error::timed_out, nullptr, {}, context);
     if (timeout_callback) {
       timeout_callback(id);
     }
@@ -162,26 +176,29 @@ private:
 
   void complete_requests(peer_requests& requests, const asio::error_code& error_code) {
     for (auto& [_, request] : requests) {
-      complete_request(std::move(request), error_code, nullptr);
+      const request_completion_context context{.ended_session = request.session};
+      complete_request(std::move(request), error_code, nullptr, {}, context);
     }
   }
 
   void complete_request(pending_request request,
                         const asio::error_code& error_code,
                         std::shared_ptr<std::vector<uint8_t>> data,
-                        std::shared_ptr<const void> reservation = {}) {
+                        std::shared_ptr<const void> reservation = {},
+                        request_completion_context context = {}) {
     request.timer->cancel();
-    deliver(std::move(request.callback), error_code, std::move(data), std::move(reservation));
+    deliver(std::move(request.callback), error_code, std::move(data), context, std::move(reservation));
   }
 
-  void deliver(async_request_callback callback,
+  void deliver(async_request_callback_with_context callback,
                const asio::error_code& error_code,
                std::shared_ptr<std::vector<uint8_t>> data,
+               request_completion_context context = {},
                std::shared_ptr<const void> reservation = {}) {
     dispatcher_client_.enqueue_to_dispatcher(
-        [callback = std::move(callback), error_code, data = std::move(data), reservation = std::move(reservation)] {
+        [callback = std::move(callback), error_code, data = std::move(data), context, reservation = std::move(reservation)] {
           static_cast<void>(reservation);
-          callback(error_code, data);
+          callback(error_code, data, context);
         });
   }
 

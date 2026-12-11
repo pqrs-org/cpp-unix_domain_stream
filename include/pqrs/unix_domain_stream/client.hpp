@@ -64,15 +64,15 @@ private:
 
 public:
   struct handlers final {
-    std::function<void(const peer_credentials&)> connected{};
+    // Each successful reconnect has a new session ID.
+    std::function<void(const session_context&, const peer_credentials&)> session_started{};
     std::function<void(const peer_credentials&)> peer_verification_failed{};
     std::function<void(const asio::error_code&)> connect_failed{};
-    std::function<void()> closed{};
+    // Reports the close reason for an announced session while the client is alive.
+    std::function<void(const session_context&, const std::error_code&)> session_ended{};
     std::function<void(const asio::error_code&)> error_occurred{};
     std::function<void(not_null_shared_ptr_t<const std::vector<uint8_t>>)> received{};
     std::function<void(client_request, not_null_shared_ptr_t<const std::vector<uint8_t>>)> request_received{};
-    std::function<void(const session_context&)> session_started{};
-    std::function<void(const session_context&, const std::error_code&)> session_ended{};
   };
 
   [[nodiscard]] signal_slot::scoped_connection connect(const handlers& callbacks) const {
@@ -220,15 +220,13 @@ public:
 
 private:
   handler_signal<handlers,
-                 &handlers::connected,
+                 &handlers::session_started,
                  &handlers::peer_verification_failed,
                  &handlers::connect_failed,
-                 &handlers::closed,
+                 &handlers::session_ended,
                  &handlers::error_occurred,
                  &handlers::received,
-                 &handlers::request_received,
-                 &handlers::session_started,
-                 &handlers::session_ended>
+                 &handlers::request_received>
       notifications_;
 
   friend class client_test_access;
@@ -556,7 +554,6 @@ private:
                   self->notification_scope_.enqueue(
                       notification_token,
                       [self] {
-                        self->notifications_.emit(&handlers::closed);
                         self->schedule_reconnect();
                       });
                 });
@@ -574,8 +571,7 @@ private:
         [self = shared_from_this(), credentials, session = p->get_session_state()] {
           session->announced = true;
           self->announced_session_ = session->id;
-          self->notifications_.emit(&handlers::session_started, session_context{session->id, std::nullopt});
-          self->notifications_.emit(&handlers::connected, credentials);
+          self->notifications_.emit(&handlers::session_started, session_context{session->id, std::nullopt}, credentials);
         });
   }
 
@@ -626,7 +622,6 @@ private:
           notification_scope_.enqueue(
               notification_token,
               [self = shared_from_this()] {
-                self->notifications_.emit(&handlers::closed);
                 self->schedule_reconnect();
               });
         }
@@ -755,7 +750,7 @@ public:
 
   // An accepted operation entered the local submission queue. If there is
   // no connection, or pending submissions fill the queue, send and request
-  // can be retried after connected. Congestion closes the affected connection
+  // can be retried after session_started. Congestion closes the affected connection
   // with asio::error::no_buffer_space. Payloads above the message or frame
   // limit, or too large for an empty queue, are permanently rejected.
   // A send queued on a connection that closes before I/O is discarded.

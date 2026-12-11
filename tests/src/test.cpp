@@ -357,12 +357,13 @@ int main() {
           }
         }
 
-        void operator()() const {}
+        void operator()(const pqrs::unix_domain_stream::session_context&,
+                        const pqrs::unix_domain_stream::peer_credentials&) const {}
       };
 
       expect(!owner->connect({}).connected());
       bool armed = false;
-      const typename owner_type::handlers callbacks{.closed = release_on_copy(owner, armed)};
+      const typename owner_type::handlers callbacks{.session_started = release_on_copy(owner, armed)};
 
       auto subscription = owner->connect(callbacks);
       expect(subscription.connected());
@@ -413,17 +414,28 @@ int main() {
     auto client = std::make_unique<pqrs::unix_domain_stream::client>(dispatcher, server_socket_file_path, make_options());
 
     std::promise<void> connected;
+    std::promise<void> accepted;
     auto server_subscription = server->connect({
         .bound = [&] {
           client->async_start();
         },
+        .session_started = [&](const auto& context, const auto& credentials) {
+          expect(context.peer.has_value());
+          expect(credentials.uid == geteuid());
+          expect(credentials.gid == getegid());
+          accepted.set_value();
+        },
     });
     auto client_subscription = client->connect({
-        .connected = [&](const auto&) {
+        .session_started = [&](const auto& context, const auto& credentials) {
+          expect(!context.peer.has_value());
+          expect(credentials.uid == geteuid());
+          expect(credentials.gid == getegid());
           connected.set_value();
         },
     });
     server->async_start();
+    expect(accepted.get_future().wait_for(std::chrono::seconds(3)) == std::future_status::ready);
     expect(connected.get_future().wait_for(std::chrono::seconds(3)) == std::future_status::ready);
 
     dispatcher->terminate();
@@ -481,7 +493,7 @@ int main() {
         .bound = [&] {
           ++canceled_calls;
         },
-        .peer_connected = [&](auto, const auto&) {
+        .session_started = [&](const auto&, const auto&) {
           ++canceled_calls;
         },
     });
@@ -494,14 +506,14 @@ int main() {
         },
     });
     auto client_subscription = client->connect({
-        .connected = [&](const auto&) {
+        .session_started = [&](const auto&, const auto&) {
           expect(dispatcher->dispatcher_thread());
           client.reset();
           destroyed.set_value();
         },
     });
     auto subsequent_subscription = client->connect({
-        .connected = [&](const auto&) {
+        .session_started = [&](const auto&, const auto&) {
           ++canceled_calls;
         },
     });
@@ -970,7 +982,8 @@ int main() {
       client target(dispatcher, server_socket_file_path, client_parameters);
       client other(dispatcher, server_socket_file_path);
       auto listener_subscription = listener.connect({
-          .peer_connected = [&](auto id, const auto&) {
+          .session_started = [&](const auto& context, const auto&) {
+            auto id = context.peer.value();
             if (target_id == 0) {
               target_id = id;
             } else if (other_id == 0) {
@@ -994,7 +1007,7 @@ int main() {
           },
       });
       auto target_subscription = target.connect({
-          .connected = [&](const auto&) {
+          .session_started = [&](const auto&, const auto&) {
             ++connections;
           },
           .error_occurred = [&](const auto& error) {
@@ -1004,7 +1017,7 @@ int main() {
           },
       });
       auto other_subscription = other.connect({
-          .connected = [&](const auto&) {
+          .session_started = [&](const auto&, const auto&) {
             ++other_connections;
           },
       });
@@ -1157,10 +1170,11 @@ int main() {
       test_server server(server_dispatcher, server_socket_file_path, server_parameters);
       test_client client(client_dispatcher, server_socket_file_path, client_parameters);
       auto server_subscription = server->connect({
-          .peer_connected = [&](auto id, const auto&) {
+          .session_started = [&](const auto& context, const auto&) {
+            auto id = context.peer.value();
             connected_peer = id;
           },
-          .peer_closed = [&](auto) {
+          .session_ended = [&](const auto&, const auto&) {
             (server_receives ? receiver_closed : remote_closed) = true;
           },
           .peer_error_occurred = [&](auto, const auto& error) {
@@ -1176,10 +1190,10 @@ int main() {
           },
       });
       auto client_subscription = client->connect({
-          .connected = [&](const auto&) {
+          .session_started = [&](const auto&, const auto&) {
             connected = true;
           },
-          .closed = [&] {
+          .session_ended = [&](const auto&, const auto&) {
             (server_receives ? remote_closed : receiver_closed) = true;
           },
           .error_occurred = [&](const auto& error) {
@@ -1279,10 +1293,11 @@ int main() {
       test_server server(server_dispatcher, server_socket_file_path, server_parameters);
       test_client client(client_dispatcher, server_socket_file_path, client_parameters);
       auto server_subscription = server->connect({
-          .peer_connected = [&](auto id, const auto&) {
+          .session_started = [&](const auto& context, const auto&) {
+            auto id = context.peer.value();
             connected_peer = id;
           },
-          .peer_closed = [&](auto) {
+          .session_ended = [&](const auto&, const auto&) {
             if (!server_requests) {
               responder_closed = true;
             }
@@ -1292,10 +1307,10 @@ int main() {
           },
       });
       auto client_subscription = client->connect({
-          .connected = [&](const auto&) {
+          .session_started = [&](const auto&, const auto&) {
             connected = true;
           },
-          .closed = [&] {
+          .session_ended = [&](const auto&, const auto&) {
             if (server_requests) {
               responder_closed = true;
             }
@@ -1382,7 +1397,8 @@ int main() {
       test_client target(dispatcher, server_socket_file_path, client_options(limits));
       test_client other(dispatcher, server_socket_file_path, make_options());
       auto server_subscription = server->connect({
-          .peer_connected = [&](auto id, const auto&) {
+          .session_started = [&](const auto& context, const auto&) {
+            auto id = context.peer.value();
             if (target_id == 0 || other_id != 0) {
               target_id = id;
             } else {
@@ -1398,7 +1414,7 @@ int main() {
           },
       });
       auto target_subscription = target->connect({
-          .connected = [&](const auto&) {
+          .session_started = [&](const auto&, const auto&) {
             ++target_connections;
           },
           .request_received = [&](auto request, auto data) {
@@ -1690,7 +1706,7 @@ int main() {
                                                                      equivalent_server_socket_file_path,
                                                                      make_options());
     auto client_subscription = client->connect({
-        .connected = [&client_connected](auto&&) {
+        .session_started = [&client_connected](const auto&, auto&&) {
           client_connected = true;
         },
     });
@@ -1852,8 +1868,10 @@ int main() {
           dispatcher, server_socket_file_path, make_options().client,
           pqrs::unix_domain_stream::default_client_verify_peer);
       std::atomic_size_t connected = 0;
+      std::atomic<pqrs::unix_domain_stream::session_id> started_session{0};
       auto client_subscription = client->connect({
-          .connected = [&](const auto&) {
+          .session_started = [&](const auto& context, const auto&) {
+            started_session = context.session;
             ++connected;
           },
       });
@@ -1861,10 +1879,14 @@ int main() {
       expect(wait_until([&] {
         return connected.load() == 1;
       }));
+      const auto original_session = started_session.load();
+      std::atomic_size_t ended = 0;
       std::atomic_size_t stale = 0;
       auto client_received_subscription = client->connect({
-          .closed = [&] {
-            ++stale;
+          .session_ended = [&](const auto& context, const auto& error) {
+            expect(context.session == original_session);
+            expect(error == asio::error::operation_aborted);
+            ++ended;
           },
           .error_occurred = [&](const auto&) {
             ++stale;
@@ -1929,6 +1951,9 @@ int main() {
       expect(result.get() == asio::error::connection_reset);
       expect(wait_dispatcher_barrier(dispatcher));
       expect(stale.load() == 0);
+      expect(wait_until([&] {
+        return ended.load() == 1;
+      }));
       if (invalidate) {
         expect(wait_until([&] {
           return connected.load() == 2;
@@ -1982,7 +2007,7 @@ int main() {
           },
       });
       auto client_subscription = client->connect({
-          .connected = [&](const auto&) {
+          .session_started = [&](const auto&, const auto&) {
             ++successes;
           },
       });
@@ -2048,7 +2073,7 @@ int main() {
           });
       std::atomic_size_t connected_count = 0;
       auto client_subscription = client->connect({
-          .connected = [&](const auto&) {
+          .session_started = [&](const auto&, const auto&) {
             expect(dispatcher->dispatcher_thread());
             ++connected_count;
           },
@@ -2118,7 +2143,8 @@ int main() {
         .bind_failed = [&](auto&& error_code) {
           std::cout << "bind_failed: " << error_code.message() << std::endl;
         },
-        .peer_connected = [&](auto peer_id, auto&&) {
+        .session_started = [&](const auto& context, auto&&) {
+          auto peer_id = context.peer.value();
           connected_peer_id = peer_id;
         },
         .received = [&](auto peer_id, auto&& buffer) {
@@ -2135,7 +2161,7 @@ int main() {
                        server_socket_file_path,
                        options);
     auto client_subscription = client->connect({
-        .connected = [&](auto&&) {
+        .session_started = [&](const auto&, auto&&) {
           client_connected = true;
         },
         .received = [&](auto&& buffer) {
@@ -2197,29 +2223,30 @@ int main() {
             .bound = [&] {
               bound = true;
             },
-            .peer_connected = [&](auto id, const auto&) {
+            .session_started = [&](const auto& context, const auto&) {
+              auto id = context.peer.value();
               server_peer = id;
-            },
-            .received = [&](auto, const auto&) {
-              data_received = true;
             },
             .session_ended = [&](const auto&, const auto&) {
               if (server_receives) {
                 record_end();
               }
             },
-        });
-        auto client_subscription = client->connect({
-            .received = [&](const auto&) {
+            .received = [&](auto, const auto&) {
               data_received = true;
             },
-            .session_started = [&](const auto&) {
+        });
+        auto client_subscription = client->connect({
+            .session_started = [&](const auto&, const auto&) {
               client_ready = true;
             },
             .session_ended = [&](const auto&, const auto&) {
               if (!server_receives) {
                 record_end();
               }
+            },
+            .received = [&](const auto&) {
+              data_received = true;
             },
         });
         server->async_start();
@@ -2303,7 +2330,8 @@ int main() {
             .bound = [&] {
               bound = true;
             },
-            .peer_connected = [&](auto id, const auto&) {
+            .session_started = [&](const auto& context, const auto&) {
+              auto id = context.peer.value();
               server_peer = id;
             },
             .request_received = [&](auto, const auto&, const auto&) {
@@ -2322,7 +2350,7 @@ int main() {
           return true;
         });
         auto client_subscription = client.connect({
-            .session_started = [&](const auto& context) {
+            .session_started = [&](const auto& context, const auto&) {
               started_session = context.session;
             },
             .session_ended = [&](const auto& context, const auto&) {
@@ -2404,13 +2432,14 @@ int main() {
             .bound = [&] {
               bound = true;
             },
-            .peer_connected = [&](auto id, const auto&) {
+            .session_started = [&](const auto& context, const auto&) {
+              auto id = context.peer.value();
               server_peer = id;
             },
             .session_ended = close_server ? record_end : nullptr,
         });
         auto client_subscription = client->connect({
-            .session_started = [&](const auto&) {
+            .session_started = [&](const auto&, const auto&) {
               client_ready = true;
             },
             .session_ended = close_server ? nullptr : record_end,
@@ -2496,10 +2525,10 @@ int main() {
         .bound = [&] {
           server_bound = true;
         },
-        .peer_connected = [&](auto, auto&&) {
+        .session_started = [&](const auto&, auto&&) {
           peer_connected = true;
         },
-        .peer_closed = [&](auto) {
+        .session_ended = [&](const auto&, const auto&) {
           peer_closed = true;
         },
         .peer_error_occurred = [&](auto, auto&&) {
@@ -2515,7 +2544,7 @@ int main() {
                        server_socket_file_path,
                        options);
     auto client_subscription = client->connect({
-        .connected = [&](auto&&) {
+        .session_started = [&](const auto&, auto&&) {
           client_connected = true;
         },
     });
@@ -2598,7 +2627,7 @@ int main() {
             .bound = [this] {
               server_bound_ = true;
             },
-            .peer_connected = [this](auto, auto&&) {
+            .session_started = [this](const auto&, auto&&) {
               ++peer_connected_count_;
             },
             .received = [this](auto peer_id, auto&& buffer) {
@@ -2747,7 +2776,8 @@ int main() {
         .bound = [&] {
           server_bound = true;
         },
-        .peer_connected = [&](auto peer_id, auto&&) {
+        .session_started = [&](const auto& context, auto&&) {
+          auto peer_id = context.peer.value();
           connected_peer_id = peer_id;
         },
         .received = [&](auto peer_id, auto&& buffer) {
@@ -2764,7 +2794,7 @@ int main() {
                        server_socket_file_path,
                        options);
     auto client_subscription = client->connect({
-        .connected = [&](auto&&) {
+        .session_started = [&](const auto&, auto&&) {
           client_connected = true;
         },
         .received = [&](auto&& buffer) {
@@ -2830,7 +2860,7 @@ int main() {
                              server_socket_file_path,
                              options);
     auto stale_client_subscription = stale_client->connect({
-        .connected = [&](auto&&) {
+        .session_started = [&](const auto&, auto&&) {
           stale_client_connected = true;
         },
         .connect_failed = [&](auto&&) {
@@ -2865,7 +2895,7 @@ int main() {
                        server_socket_file_path,
                        options);
     auto client_subscription = client->connect({
-        .connected = [&](auto&&) {
+        .session_started = [&](const auto&, auto&&) {
           client_connected = true;
         },
     });
@@ -3012,7 +3042,7 @@ int main() {
         .bound = [&] {
           server_bound = true;
         },
-        .peer_connected = [&](auto, auto&&) {
+        .session_started = [&](const auto&, auto&&) {
           peer_connected_thread_id_promise.set_value(std::this_thread::get_id());
         },
     });
@@ -3025,7 +3055,7 @@ int main() {
                        server_socket_file_path,
                        options);
     auto client_subscription = client->connect({
-        .connected = [&](auto&&) {
+        .session_started = [&](const auto&, auto&&) {
           client_connected = true;
         },
     });
@@ -3074,7 +3104,8 @@ int main() {
         .bound = [&] {
           bound = true;
         },
-        .peer_connected = [&](auto id, const auto&) {
+        .session_started = [&](const auto& context, const auto&) {
+          auto id = context.peer.value();
           verified_peer = id;
         },
     });
@@ -3161,7 +3192,7 @@ int main() {
         .bound = [&] {
           server_bound = true;
         },
-        .peer_connected = [&](auto, auto&&) {
+        .session_started = [&](const auto&, auto&&) {
           ++peer_connected_count;
         },
         .received = [&](auto, auto&& buffer) {
@@ -3264,7 +3295,7 @@ int main() {
           return false;
         });
     auto client_subscription = client->connect({
-        .connected = [&](auto&&) {
+        .session_started = [&](const auto&, auto&&) {
           client_connected = true;
         },
         .peer_verification_failed = [&](auto&&) {
@@ -3311,7 +3342,7 @@ int main() {
       test_client client(dispatcher, server_socket_file_path, make_options(),
                          server_verifies ? peer_verifier(default_client_verify_peer) : peer_verifier(verifier));
       auto server_subscription = server->connect({
-          .peer_connected = [&](auto, const auto&) {
+          .session_started = [&](const auto&, const auto&) {
             ++server_connections;
           },
           .received = [&](auto, auto data) {
@@ -3321,7 +3352,7 @@ int main() {
           },
       });
       auto client_subscription = client->connect({
-          .connected = [&](const auto&) {
+          .session_started = [&](const auto&, const auto&) {
             ++client_connections;
           },
           .peer_verification_failed = [&](const auto&) {
@@ -3749,7 +3780,7 @@ int main() {
                        server_socket_file_path,
                        options);
     auto client_subscription = client->connect({
-        .connected = [&](auto&&) {
+        .session_started = [&](const auto&, auto&&) {
           client_connected = true;
         },
     });
@@ -3829,10 +3860,10 @@ int main() {
                        server_socket_file_path,
                        options);
     auto client_subscription = client->connect({
-        .connected = [&](auto&&) {
+        .session_started = [&](const auto&, auto&&) {
           ++client_connected_count;
         },
-        .closed = [&] {
+        .session_ended = [&](const auto&, const auto&) {
           ++client_closed_count;
         },
     });
@@ -3927,21 +3958,17 @@ int main() {
                        server_socket_file_path,
                        options);
     auto client_subscription = client->connect({
-        .connected = [&](auto&&) {
-          ++client_connected_count;
-        },
-        .closed = [&] {
-          ++client_closed_count;
-        },
-        .received = [&](auto&& buffer) {
-          client_received_count += buffer->size();
-        },
-        .session_started = [&](const auto& context) {
+        .session_started = [&](const auto& context, const auto&) {
           ready_session = context.session;
+          ++client_connected_count;
         },
         .session_ended = [&](const auto& context, const auto& error) {
           ended_session = context.session;
           timed_out_session = error == asio::error::timed_out;
+          ++client_closed_count;
+        },
+        .received = [&](auto&& buffer) {
+          client_received_count += buffer->size();
         },
     });
     client->async_start();
@@ -4048,7 +4075,8 @@ int main() {
     test_server server(dispatcher, server_socket_file_path, options);
     test_client client(dispatcher, server_socket_file_path, options);
     auto server_subscription = server->connect({
-        .peer_connected = [&](auto peer, const auto&) {
+        .session_started = [&](const auto& context, const auto&) {
+          auto peer = context.peer.value();
           connected_peer = peer;
         },
         .request_received = [&](auto peer, auto request, auto data) {
@@ -4056,7 +4084,7 @@ int main() {
         },
     });
     auto client_subscription = client->connect({
-        .connected = [&](const auto&) {
+        .session_started = [&](const auto&, const auto&) {
           client_connected = true;
         },
         .request_received = [&](auto request, auto data) {
@@ -4138,7 +4166,7 @@ int main() {
     });
     test_client client(dispatcher, server_socket_file_path, make_options());
     auto client_subscription = client->connect({
-        .connected = [&](const auto&) {
+        .session_started = [&](const auto&, const auto&) {
           ++connected;
         },
     });
@@ -4212,7 +4240,8 @@ int main() {
 
     auto start_request = [&](test_server& server, uint8_t data, auto& result) {
       return server->connect({
-          .peer_connected = [server_ptr = server.operator->(), data, result_ptr = &result](auto id, const auto&) {
+          .session_started = [server_ptr = server.operator->(), data, result_ptr = &result](const auto& context, const auto&) {
+            auto id = context.peer.value();
             expect(server_ptr->async_request(id, {data}, [result_ptr](const auto& error, auto response) {
               result_ptr->set_value({error, response});
             }) == submission_result::accepted);
@@ -4282,7 +4311,8 @@ int main() {
       test_server server(dispatcher, server_socket_file_path, options);
       test_client client(dispatcher, server_socket_file_path, options);
       auto server_subscription = server->connect({
-          .peer_connected = [&](auto id, const auto&) {
+          .session_started = [&](const auto& context, const auto&) {
+            auto id = context.peer.value();
             connected_peer = id;
           },
           .request_received = [&](auto id, auto request, auto data) {
@@ -4293,7 +4323,7 @@ int main() {
           },
       });
       auto client_subscription = client->connect({
-          .connected = [&](const auto&) {
+          .session_started = [&](const auto&, const auto&) {
             ++client_connections;
           },
           .request_received = [&](auto request, auto data) {
@@ -4373,7 +4403,8 @@ int main() {
       auto completion = result.get_future();
       test_server server(server_dispatcher, server_socket_file_path, options);
       auto server_subscription = server->connect({
-          .peer_connected = [&](auto id, const auto&) {
+          .session_started = [&](const auto& context, const auto&) {
+            auto id = context.peer.value();
             peer_id = id;
           },
           .request_received = [&](auto id, auto request, auto payload) {
@@ -4451,7 +4482,8 @@ int main() {
       auto options = make_options();
       test_server server(server_dispatcher, server_socket_file_path, options);
       auto server_subscription = server->connect({
-          .peer_connected = [&](auto id, const auto&) {
+          .session_started = [&](const auto& context, const auto&) {
+            auto id = context.peer.value();
             connected_peer = id;
           },
           .request_received = [&](auto, auto, auto) {
@@ -4625,7 +4657,8 @@ int main() {
         .bound = [&] {
           server_bound = true;
         },
-        .peer_connected = [&](auto peer_id, auto&&) {
+        .session_started = [&](const auto& context, auto&&) {
+          auto peer_id = context.peer.value();
           connected_peer_id = peer_id;
         },
     });
@@ -4641,7 +4674,7 @@ int main() {
                        server_socket_file_path,
                        options);
     auto client_subscription = client->connect({
-        .connected = [&](auto&&) {
+        .session_started = [&](const auto&, auto&&) {
           client_connected = true;
         },
     });
@@ -4727,7 +4760,8 @@ int main() {
         .bound = [&] {
           server_bound = true;
         },
-        .peer_connected = [&](auto peer_id, auto&&) {
+        .session_started = [&](const auto& context, auto&&) {
+          auto peer_id = context.peer.value();
           if (target_peer_id == 0) {
             target_peer_id = peer_id;
           } else {
@@ -4748,7 +4782,7 @@ int main() {
                               server_socket_file_path,
                               options);
     auto target_client_subscription = target_client->connect({
-        .connected = [&](auto&&) {
+        .session_started = [&](const auto&, auto&&) {
           target_client_connected = true;
         },
         .request_received = [&](auto request, auto&&) {
@@ -4768,7 +4802,7 @@ int main() {
     auto other_client = std::make_shared<pqrs::unix_domain_stream::impl::client_state>(
         dispatcher, server_socket_file_path, options.client, pqrs::unix_domain_stream::default_client_verify_peer);
     auto other_client_subscription = other_client->connect({
-        .connected = [&](auto&&) {
+        .session_started = [&](const auto&, auto&&) {
           other_client_connected = true;
         },
     });
@@ -4846,7 +4880,8 @@ int main() {
         .bound = [&] {
           server_bound = true;
         },
-        .peer_connected = [&](auto peer_id, auto&&) {
+        .session_started = [&](const auto& context, auto&&) {
+          auto peer_id = context.peer.value();
           connected_peer_id = peer_id;
         },
     });
@@ -4860,10 +4895,10 @@ int main() {
                        server_socket_file_path,
                        options);
     auto client_subscription = client->connect({
-        .connected = [&](auto&&) {
+        .session_started = [&](const auto&, auto&&) {
           client_connected = true;
         },
-        .closed = [&] {
+        .session_ended = [&](const auto&, const auto&) {
           ++client_closed_count;
         },
         .request_received = [&](auto, auto&&) {
@@ -4945,18 +4980,16 @@ int main() {
         .bound = [&] {
           server_bound = true;
         },
-        .peer_connected = [&](auto peer_id, auto&&) {
-          connected_peer_id = peer_id;
-        },
-        .received = [&](auto, auto&& buffer) {
-          server_received_count += buffer->size();
-        },
-        .session_started = [&](const auto& context) {
+        .session_started = [&](const auto& context, const auto&) {
           ready_session = context.session;
+          connected_peer_id = context.peer.value();
         },
         .session_ended = [&](const auto& context, const auto& error) {
           ended_session = context.session;
           timed_out_session = error == asio::error::timed_out;
+        },
+        .received = [&](auto, auto&& buffer) {
+          server_received_count += buffer->size();
         },
     });
     server->async_start();
@@ -4969,10 +5002,10 @@ int main() {
                        server_socket_file_path,
                        options);
     auto client_subscription = client->connect({
-        .connected = [&](auto&&) {
+        .session_started = [&](const auto&, auto&&) {
           ++client_connected_count;
         },
-        .closed = [&] {
+        .session_ended = [&](const auto&, const auto&) {
           ++client_closed_count;
         },
         .request_received = [&](auto, auto&&) {
@@ -5057,7 +5090,8 @@ int main() {
         .bound = [&] {
           server_bound = true;
         },
-        .peer_connected = [&](auto peer_id, auto&&) {
+        .session_started = [&](const auto& context, auto&&) {
+          auto peer_id = context.peer.value();
           if (target_peer_id == 0) {
             target_peer_id = peer_id;
           } else {
@@ -5078,10 +5112,10 @@ int main() {
                               server_socket_file_path,
                               options);
     auto target_client_subscription = target_client->connect({
-        .connected = [&](auto&&) {
+        .session_started = [&](const auto&, auto&&) {
           target_client_connected = true;
         },
-        .closed = [&] {
+        .session_ended = [&](const auto&, const auto&) {
           ++target_client_closed_count;
         },
         .request_received = [&](auto, auto&&) {
@@ -5101,10 +5135,10 @@ int main() {
                              server_socket_file_path,
                              options);
     auto other_client_subscription = other_client->connect({
-        .connected = [&](auto&&) {
+        .session_started = [&](const auto&, auto&&) {
           other_client_connected = true;
         },
-        .closed = [&] {
+        .session_ended = [&](const auto&, const auto&) {
           ++other_client_closed_count;
         },
     });
@@ -5175,7 +5209,8 @@ int main() {
         .bound = [&] {
           server_bound = true;
         },
-        .peer_connected = [&](auto peer_id, auto&&) {
+        .session_started = [&](const auto& context, auto&&) {
+          auto peer_id = context.peer.value();
           connected_peer_id = peer_id;
         },
     });
@@ -5189,7 +5224,7 @@ int main() {
                        server_socket_file_path,
                        options);
     auto client_subscription = client->connect({
-        .connected = [&](auto&&) {
+        .session_started = [&](const auto&, auto&&) {
           client_connected = true;
         },
         .request_received = [&](auto, auto&&) {
@@ -5268,7 +5303,7 @@ int main() {
           .bound = [&] {
             ++bound_count;
           },
-          .peer_connected = [&](auto, const auto&) {
+          .session_started = [&](const auto&, const auto&) {
             ++connected_count;
           },
       });
@@ -5384,7 +5419,8 @@ int main() {
 
       std::promise<pqrs::unix_domain_stream::peer_id> connected;
       auto server_peer_connected_subscription = server->connect({
-          .peer_connected = [&](auto id, const auto&) {
+          .session_started = [&](const auto& context, const auto&) {
+            auto id = context.peer.value();
             connected.set_value(id);
           },
       });
@@ -5394,7 +5430,8 @@ int main() {
       auto id = connected.get_future().get();
       std::atomic_size_t closed_count = 0;
       auto server_peer_closed_subscription = server->connect({
-          .peer_closed = [&](auto closed_id) {
+          .session_ended = [&](const auto& context, const auto&) {
+            auto closed_id = context.peer.value();
             expect(closed_id == id);
             expect(dispatcher->dispatcher_thread());
             ++closed_count;
@@ -5478,7 +5515,8 @@ int main() {
     expect(bound.get_future().wait_for(std::chrono::seconds(3)) == std::future_status::ready);
     std::promise<pqrs::unix_domain_stream::peer_id> connected;
     auto server_peer_connected_subscription = server->connect({
-        .peer_connected = [&](auto id, const auto&) {
+        .session_started = [&](const auto& context, const auto&) {
+          auto id = context.peer.value();
           connected.set_value(id);
         },
     });
@@ -5489,7 +5527,8 @@ int main() {
     auto id = connected.get_future().get();
     std::atomic_size_t closed_count = 0;
     auto server_peer_closed_subscription = server->connect({
-        .peer_closed = [&](auto closed_id) {
+        .session_ended = [&](const auto& context, const auto&) {
+          auto closed_id = context.peer.value();
           expect(closed_id == id);
           expect(dispatcher->dispatcher_thread());
           std::array<uint8_t, 1024> buffer;
@@ -5550,7 +5589,8 @@ int main() {
         .bound = [&] {
           server_bound = true;
         },
-        .peer_connected = [&](auto peer_id, auto&&) {
+        .session_started = [&](const auto& context, auto&&) {
+          auto peer_id = context.peer.value();
           connected_peer_id = peer_id;
         },
     });
@@ -5564,7 +5604,7 @@ int main() {
                        server_socket_file_path,
                        options);
     auto client_subscription = client->connect({
-        .connected = [&](auto&&) {
+        .session_started = [&](const auto&, auto&&) {
           client_connected = true;
         },
         .request_received = [&](auto, auto&&) {
@@ -5630,7 +5670,8 @@ int main() {
         .bound = [&] {
           server_bound = true;
         },
-        .peer_connected = [&](auto peer_id, auto&&) {
+        .session_started = [&](const auto& context, auto&&) {
+          auto peer_id = context.peer.value();
           connected_peer_id = peer_id;
         },
     });
@@ -5644,7 +5685,7 @@ int main() {
                        server_socket_file_path,
                        options);
     auto client_subscription = client->connect({
-        .connected = [&](auto&&) {
+        .session_started = [&](const auto&, auto&&) {
           client_connected = true;
         },
         .request_received = [&](auto, auto&&) {
@@ -5815,7 +5856,7 @@ int main() {
                        server_socket_file_path,
                        options);
     auto client_subscription = client->connect({
-        .connected = [&](auto&&) {
+        .session_started = [&](const auto&, auto&&) {
           ++connected_count;
         },
         .connect_failed = [&](auto&&) {
@@ -5890,7 +5931,7 @@ int main() {
                        server_socket_file_path,
                        options);
     auto client_subscription = client->connect({
-        .connected = [&](auto&&) {
+        .session_started = [&](const auto&, auto&&) {
           ++client_connected_count;
         },
         .received = [&](auto&& buffer) {
@@ -5940,7 +5981,7 @@ int main() {
                        server_socket_file_path,
                        options);
     auto client_subscription = client->connect({
-        .connected = [&](auto&&) {
+        .session_started = [&](const auto&, auto&&) {
           ++connected_count;
         },
         .connect_failed = [&](auto&&) {
@@ -6010,7 +6051,8 @@ int main() {
     test_server server(dispatcher, server_socket_file_path, server_options(limits));
     test_client client(dispatcher, server_socket_file_path, client_options(limits));
     auto server_subscription = server->connect({
-        .peer_connected = [&](auto id, const auto&) {
+        .session_started = [&](const auto& context, const auto&) {
+          auto id = context.peer.value();
           connected_peer = id;
           ++server_connections;
         },
@@ -6020,7 +6062,7 @@ int main() {
         },
     });
     auto client_subscription = client->connect({
-        .connected = [&](const auto&) {
+        .session_started = [&](const auto&, const auto&) {
           ++client_connections;
         },
         .request_received = [&](auto request, auto data) {
@@ -6095,7 +6137,7 @@ int main() {
       test_client client(dispatcher, server_socket_file_path, client_options(common));
       std::atomic_bool connected = false;
       auto client_subscription = client->connect({
-          .connected = [&](const auto&) {
+          .session_started = [&](const auto&, const auto&) {
             connected = true;
           },
       });
@@ -6411,7 +6453,7 @@ int main() {
         .closed = [&] {
           ++closed_count;
         },
-        .peer_connected = [&](auto, auto&&) {
+        .session_started = [&](const auto&, auto&&) {
           ++peer_connected_count;
         },
         .received = [&](auto peer_id, auto&& buffer) {
@@ -6443,7 +6485,7 @@ int main() {
                        server_socket_file_path,
                        options);
     auto client_subscription = client->connect({
-        .connected = [&](auto&&) {
+        .session_started = [&](const auto&, auto&&) {
           client_connected = true;
         },
         .received = [&](auto&& buffer) {
@@ -6503,7 +6545,7 @@ int main() {
         .bound = [&] {
           server_bound = true;
         },
-        .peer_closed = [&](auto) {
+        .session_ended = [&](const auto&, const auto&) {
           peer_closed = true;
         },
         .peer_error_occurred = [&](auto, auto&& error_code) {
@@ -6574,10 +6616,10 @@ int main() {
         .bound = [&] {
           server_bound = true;
         },
-        .peer_connected = [&](auto, auto&&) {
+        .session_started = [&](const auto&, auto&&) {
           ++peer_connected_count;
         },
-        .peer_closed = [&](auto) {
+        .session_ended = [&](const auto&, const auto&) {
           ++peer_closed_count;
         },
         .peer_error_occurred = [&](auto, auto&& error_code) {
@@ -6744,10 +6786,10 @@ int main() {
         .bound = [&] {
           server_bound = true;
         },
-        .peer_connected = [&](auto, auto&&) {
+        .session_started = [&](const auto&, auto&&) {
           peer_connected = true;
         },
-        .peer_closed = [&](auto) {
+        .session_ended = [&](const auto&, const auto&) {
           peer_closed = true;
         },
         .peer_error_occurred = [&](auto, auto&& error_code) {
@@ -6832,7 +6874,7 @@ int main() {
                        server_socket_file_path,
                        options);
     auto client_subscription = client->connect({
-        .connected = [&](auto&&) {
+        .session_started = [&](const auto&, auto&&) {
           client_connected = true;
         },
         .received = [&](auto&& buffer) {

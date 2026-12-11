@@ -44,16 +44,18 @@ private:
 
 public:
   struct handlers final {
+    // Listener notifications.
     std::function<void()> bound{};
     std::function<void(const asio::error_code&)> bind_failed{};
+    // Reports a listener failure before an automatic rebind. async_stop() skips this notification.
     std::function<void()> closed{};
-    std::function<void(peer_id, const peer_credentials&)> peer_connected{};
-    std::function<void(peer_id)> peer_closed{};
+
+    std::function<void(const session_context&, const peer_credentials&)> session_started{};
+    // Reports the close reason for an announced session while the server is alive.
+    std::function<void(const session_context&, const std::error_code&)> session_ended{};
     std::function<void(peer_id, const asio::error_code&)> peer_error_occurred{};
     std::function<void(peer_id, not_null_shared_ptr_t<const std::vector<uint8_t>>)> received{};
     std::function<void(peer_id, request_id, not_null_shared_ptr_t<const std::vector<uint8_t>>)> request_received{};
-    std::function<void(const session_context&)> session_started{};
-    std::function<void(const session_context&, const std::error_code&)> session_ended{};
   };
 
   [[nodiscard]] signal_slot::scoped_connection connect(const handlers& callbacks) const {
@@ -230,13 +232,11 @@ private:
                  &handlers::bound,
                  &handlers::bind_failed,
                  &handlers::closed,
-                 &handlers::peer_connected,
-                 &handlers::peer_closed,
+                 &handlers::session_started,
+                 &handlers::session_ended,
                  &handlers::peer_error_occurred,
                  &handlers::received,
-                 &handlers::request_received,
-                 &handlers::session_started,
-                 &handlers::session_ended>
+                 &handlers::request_received>
       notifications_;
 
   friend class server_test_access;
@@ -469,9 +469,7 @@ private:
                       self->exposed_peers_.emplace(id, weak_p);
                     }
                     self->announced_sessions_.insert(session);
-                    self->notifications_.emit(&handlers::session_started, session_context{session, id});
-                    self->notifications_.emit(&handlers::peer_connected, id,
-                                              credentials);
+                    self->notifications_.emit(&handlers::session_started, session_context{session, id}, credentials);
                   } else {
                     asio::post(
                         self->io_ctx_,
@@ -549,9 +547,9 @@ private:
                 });
 
             // Remote disconnects and peer I/O errors bypass close_peer(), so they
-            // need this notification path. For local closes, enqueue_peer_closed()
+            // need this notification path. For local closes, enqueue_session_ended()
             // suppresses duplicates from the async_close completion callback.
-            self->enqueue_peer_closed(id, session, error_code);
+            self->enqueue_session_ended(id, session, error_code);
           }
         },
     });
@@ -758,11 +756,11 @@ private:
       // may destroy it before its queued closed signal runs. Therefore, queue
       // the server-owned notification explicitly in the async_close completion
       // callback instead of relying on that signal. This also ensures the
-      // socket is closed before peer_closed is delivered.
+      // socket is closed before session_ended is delivered.
       auto session = it->second->get_session_id();
       it->second->async_close([weak_self = weak_from_this(), id, session](const auto& error) {
         if (auto self = weak_self.lock()) {
-          self->enqueue_peer_closed(id, session, error);
+          self->enqueue_session_ended(id, session, error);
         }
       },
                               session_reason);
@@ -770,20 +768,15 @@ private:
     }
   }
 
-  void enqueue_peer_closed(peer_id id, session_id session, const asio::error_code& error) {
+  void enqueue_session_ended(peer_id id, session_id session, const asio::error_code& error) {
     enqueue_to_dispatcher([this, id, session, error] {
-      bool was_exposed;
       {
         std::lock_guard lock(exposed_peers_mutex_);
-        was_exposed = exposed_peers_.erase(id) > 0;
+        exposed_peers_.erase(id);
       }
-      // The peer's already queued deliveries have run or been suppressed at
-      // the same dispatcher boundary as the legacy close notification.
+      // Already queued deliveries for this peer have run or been suppressed.
       if (announced_sessions_.erase(session)) {
         notifications_.emit(&handlers::session_ended, session_context{session, id}, error);
-      }
-      if (was_exposed) {
-        notifications_.emit(&handlers::peer_closed, id);
       }
     });
   }
@@ -808,7 +801,7 @@ private:
     for (auto& [id, p] : peers_) {
       p->async_close([weak_self = weak_from_this(), id, session = p->get_session_id()](const auto& error) {
         if (auto self = weak_self.lock()) {
-          self->enqueue_peer_closed(id, session, error);
+          self->enqueue_session_ended(id, session, error);
         }
       },
                      asio::error::operation_aborted);

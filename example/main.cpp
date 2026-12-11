@@ -37,12 +37,14 @@ public:
         .closed = [] {
           std::cout << "server closed" << std::endl;
         },
-        .peer_connected = [](auto peer_id, auto&& credentials) {
-          std::cout << "server peer_connected peer_id:" << peer_id << std::endl;
+        .session_started = [](const auto& context, auto&& credentials) {
+          auto peer_id = context.peer.value();
+          std::cout << "server session started peer_id:" << peer_id << " session_id:" << context.session << std::endl;
           example_app::output_peer_credentials(credentials);
         },
-        .peer_closed = [](auto peer_id) {
-          std::cout << "server peer_closed peer_id:" << peer_id << std::endl;
+        .session_ended = [](const auto& context, const auto& error) {
+          std::cout << "server session ended peer_id:" << context.peer.value()
+                    << " session_id:" << context.session << " " << error.message() << std::endl;
         },
         .peer_error_occurred = [](auto peer_id, auto&& error_code) {
           std::cout << "server peer_error_occurred peer_id:" << peer_id << " " << error_code.message() << std::endl;
@@ -64,8 +66,8 @@ public:
     });
 
     client_subscription_ = client_->connect({
-        .connected = [this](auto&& credentials) {
-          std::cout << "client connected" << std::endl;
+        .session_started = [this](const auto& context, const auto& credentials) {
+          std::cout << "client session started session_id:" << context.session << std::endl;
           output_peer_credentials(credentials);
 
           if (initial_messages_sent_.exchange(true)) {
@@ -110,8 +112,8 @@ public:
         .connect_failed = [](auto&& error_code) {
           std::cout << "client connect_failed:" << error_code.message() << std::endl;
         },
-        .closed = [] {
-          std::cout << "client closed" << std::endl;
+        .session_ended = [](const auto& context, const auto& error) {
+          std::cout << "client session ended session_id:" << context.session << " " << error.message() << std::endl;
         },
         .error_occurred = [](auto&& error_code) {
           std::cout << "client error_occurred:" << error_code.message() << std::endl;

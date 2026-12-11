@@ -34,9 +34,6 @@ public:
         .bind_failed = [](auto&& error_code) {
           std::cout << "server bind_failed:" << error_code.message() << std::endl;
         },
-        .closed = [] {
-          std::cout << "server closed" << std::endl;
-        },
         .session_started = [](const auto& context, auto&& credentials) {
           auto peer_id = context.peer.value();
           std::cout << "server session started peer_id:" << peer_id << " session_id:" << context.session << std::endl;

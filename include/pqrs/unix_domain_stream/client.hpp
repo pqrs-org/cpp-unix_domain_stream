@@ -142,9 +142,9 @@ public:
     });
   }
 
-  void async_stop() {
-    enqueue_to_dispatcher([this] {
-      stop();
+  void async_stop(std::function<void()> completion = {}) {
+    enqueue_to_dispatcher([this, completion = std::move(completion)]() mutable {
+      stop(std::move(completion));
     });
   }
 
@@ -276,17 +276,28 @@ private:
   }
 
   // This method is executed in the dispatcher thread.
-  void stop() {
+  void stop(std::function<void()> completion) {
     notification_scope_.stop();
     reconnect_task_.cancel();
     auto weak_self = weak_from_this();
 
     asio::post(
         io_ctx_,
-        [weak_self] {
+        [weak_self, completion = std::move(completion)]() mutable {
           if (auto self = weak_self.lock()) {
             self->close_connecting_socket();
             self->close_peer(asio::error::operation_aborted);
+
+            if (completion) {
+              // Peer closes are posted to this executor. Let their close
+              // completions queue session_ended before posting stop completion.
+              asio::post(self->io_ctx_,
+                         [weak_self, completion = std::move(completion)]() mutable {
+                           if (auto self = weak_self.lock()) {
+                             self->enqueue_to_dispatcher(std::move(completion));
+                           }
+                         });
+            }
           }
         });
   }
@@ -740,8 +751,11 @@ public:
     state_->async_start();
   }
 
-  void async_stop() const {
-    state_->async_stop();
+  // Completion runs on the dispatcher after session_ended for the sessions
+  // closed by this stop. Keep this object, its subscriptions, and the running
+  // dispatcher alive until completion.
+  void async_stop(std::function<void()> completion = {}) const {
+    state_->async_stop(std::move(completion));
   }
 
   void async_invalidate_connection() const {

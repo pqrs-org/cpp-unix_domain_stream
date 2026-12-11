@@ -14,6 +14,7 @@
 #include <thread>
 #include <type_traits>
 #include <unistd.h>
+#include <unordered_set>
 #include <utility>
 
 namespace pqrs::unix_domain_stream::impl {
@@ -2395,6 +2396,89 @@ int main() {
       client_dispatcher->terminate();
       server_dispatcher->terminate();
     }
+  };
+
+  "unix_domain_stream::async_stop_completes_after_session_ended"_test = [] {
+    using namespace pqrs::unix_domain_stream;
+    using namespace std::chrono_literals;
+
+    auto time_source = std::make_shared<pqrs::dispatcher::hardware_time_source>();
+    auto dispatcher = std::make_shared<pqrs::dispatcher::dispatcher>(time_source);
+    prepare_socket_file_path(server_socket_file_path);
+
+    std::atomic_bool bound{false};
+    std::atomic_size_t server_started{0};
+    std::atomic_size_t clients_started{0};
+    std::promise<std::error_code> client_ended;
+    std::promise<std::size_t> client_stopped;
+    std::promise<std::size_t> server_stopped;
+    std::size_t client_ended_count = 0;
+    std::unordered_set<session_id> server_sessions;
+
+    {
+      server server(dispatcher, server_socket_file_path, make_options().server);
+      auto server_subscription = server.connect({
+          .bound = [&] {
+            bound = true;
+          },
+          .session_started = [&](const auto& context, const auto&) {
+            server_sessions.insert(context.session);
+            ++server_started;
+          },
+          .session_ended = [&](const auto& context, const auto&) {
+            expect(server_sessions.erase(context.session) == 1_u);
+          },
+      });
+      server.async_start();
+      expect(wait_until([&] {
+        return bound.load();
+      }));
+
+      constexpr auto client_count = 3uz;
+      std::array<std::unique_ptr<client>, client_count> clients;
+      std::array<pqrs::signal_slot::scoped_connection, client_count> subscriptions;
+      for (auto i = 0uz; i < clients.size(); ++i) {
+        clients[i] = std::make_unique<client>(dispatcher, server_socket_file_path, make_options().client);
+        subscriptions[i] = clients[i]->connect({
+            .session_started = [&](const auto&, const auto&) {
+              ++clients_started;
+            },
+            .session_ended = [&, i](const auto&, const auto& error) {
+              if (i == 0 && ++client_ended_count == 1) {
+                client_ended.set_value(error);
+              }
+            },
+        });
+        clients[i]->async_start();
+      }
+
+      if (expect(wait_until([&] {
+            return server_started == clients.size() && clients_started == clients.size();
+          }))) {
+        auto client_result = client_ended.get_future();
+        auto client_stop = client_stopped.get_future();
+        clients.front()->async_stop([&] {
+          client_stopped.set_value(client_ended_count);
+        });
+        if (expect(client_stop.wait_for(3s) == std::future_status::ready)) {
+          expect(client_stop.get() == 1_u);
+          if (expect(client_result.wait_for(0s) == std::future_status::ready)) {
+            expect(client_result.get() == asio::error::operation_aborted);
+          }
+          clients.front().reset();
+        }
+
+        auto server_stop = server_stopped.get_future();
+        server.async_stop([&] {
+          server_stopped.set_value(server_sessions.size());
+        });
+        if (expect(server_stop.wait_for(3s) == std::future_status::ready)) {
+          expect(server_stop.get() == 0_u);
+        }
+      }
+    }
+
+    dispatcher->terminate();
   };
 
   "unix_domain_stream::session_ended preserves the first close reason"_test = [] {
@@ -6174,13 +6258,9 @@ int main() {
     auto server = std::make_shared<impl::server_state>(
         dispatcher, server_socket_file_path, make_options().server, default_verify_peer);
     std::atomic_size_t bound_count = 0;
-    std::atomic_size_t closed_count = 0;
     auto subscription = server->connect({
         .bound = [&] {
           ++bound_count;
-        },
-        .closed = [&] {
-          ++closed_count;
         },
     });
     server->async_start();
@@ -6190,11 +6270,10 @@ int main() {
         }))) {
       auto old_accept = invoke_on_io_context([&] {
         auto completion = access::make_accept_completion(*server);
-        access::close_acceptor(*server);
+        // A current accept failure must trigger an automatic rebind.
+        completion(asio::error::connection_aborted, stream::socket(impl::runtime_test_access::get_io_context()));
         return completion;
       });
-      // A listener can be replaced while the server's running session stays active.
-      server->async_start();
       if (expect(wait_until([&] {
             return bound_count.load() == 2;
           }))) {
@@ -6214,8 +6293,6 @@ int main() {
           return access::acceptor_is_open(*server);
         });
         expect(listener_open);
-        expect(wait_dispatcher_barrier(dispatcher));
-        expect(closed_count.load() == 0_u);
 
         if (listener_open) {
           asio::io_context io;
@@ -6256,13 +6333,9 @@ int main() {
         auto server = std::make_shared<pqrs::unix_domain_stream::impl::server_state>(
             dispatcher, server_socket_file_path, options, pqrs::unix_domain_stream::default_verify_peer);
         std::atomic_size_t bound_count = 0;
-        std::atomic_size_t closed_count = 0;
         auto server_subscription = server->connect({
             .bound = [&] {
               ++bound_count;
-            },
-            .closed = [&] {
-              ++closed_count;
             },
         });
         server->async_start();
@@ -6384,7 +6457,6 @@ int main() {
           });
           expect(new_probe_unchanged);
           expect(wait_dispatcher_barrier(dispatcher));
-          expect(closed_count.load() == 0);
           expect(bound_count.load() == (restart ? 2u : 1u));
 
           // The new response must still finish its probe, and a subsequent probe
@@ -6432,7 +6504,6 @@ int main() {
         }));
 
     std::atomic<size_t> bound_count = 0;
-    std::atomic<size_t> closed_count = 0;
     std::atomic<size_t> peer_connected_count = 0;
     std::atomic<size_t> client_received_count = 0;
     std::atomic<size_t> verify_peer_count = 0;
@@ -6449,9 +6520,6 @@ int main() {
     auto server_subscription = server->connect({
         .bound = [&] {
           ++bound_count;
-        },
-        .closed = [&] {
-          ++closed_count;
         },
         .session_started = [&](const auto&, auto&&) {
           ++peer_connected_count;
@@ -6470,9 +6538,6 @@ int main() {
     std::error_code error_code;
     std::filesystem::remove(server_socket_file_path, error_code);
 
-    expect(wait_until([&] {
-      return closed_count.load() >= 1_i;
-    }));
     expect(wait_until([&] {
       return bound_count.load() >= 2_i;
     }));

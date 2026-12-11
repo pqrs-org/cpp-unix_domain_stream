@@ -47,8 +47,6 @@ public:
     // Listener notifications.
     std::function<void()> bound{};
     std::function<void(const asio::error_code&)> bind_failed{};
-    // Reports a listener failure before an automatic rebind. async_stop() skips this notification.
-    std::function<void()> closed{};
 
     std::function<void(const session_context&, const peer_credentials&)> session_started{};
     // Reports the close reason for an announced session while the server is alive.
@@ -127,9 +125,9 @@ public:
     });
   }
 
-  void async_stop() {
-    enqueue_to_dispatcher([this] {
-      stop();
+  void async_stop(std::function<void()> completion = {}) {
+    enqueue_to_dispatcher([this, completion = std::move(completion)]() mutable {
+      stop(std::move(completion));
     });
   }
 
@@ -231,7 +229,6 @@ private:
   handler_signal<handlers,
                  &handlers::bound,
                  &handlers::bind_failed,
-                 &handlers::closed,
                  &handlers::session_started,
                  &handlers::session_ended,
                  &handlers::peer_error_occurred,
@@ -287,7 +284,7 @@ private:
   }
 
   // This method is executed in the dispatcher thread.
-  void stop() {
+  void stop(std::function<void()> completion) {
     notification_scope_.stop();
     bind_retry_task_.cancel();
     socket_path_health_check_task_.cancel();
@@ -299,10 +296,21 @@ private:
 
     asio::post(
         io_ctx_,
-        [weak_self] {
+        [weak_self, completion = std::move(completion)]() mutable {
           if (auto self = weak_self.lock()) {
             self->close_acceptor();
             self->close_all_peers();
+
+            if (completion) {
+              // Peer closes are posted to this executor. Let their close
+              // completions queue session_ended before posting stop completion.
+              asio::post(self->io_ctx_,
+                         [weak_self, completion = std::move(completion)]() mutable {
+                           if (auto self = weak_self.lock()) {
+                             self->enqueue_to_dispatcher(std::move(completion));
+                           }
+                         });
+            }
           }
         });
   }
@@ -427,7 +435,6 @@ private:
         notification_scope_.enqueue(
             notification_token,
             [self = shared_from_this()] {
-              self->notifications_.emit(&handlers::closed);
               self->schedule_bind_retry();
             });
       }
@@ -741,7 +748,6 @@ private:
     notification_scope_.enqueue(
         notification_token,
         [self = shared_from_this()] {
-          self->notifications_.emit(&handlers::closed);
           self->schedule_bind_retry();
         });
   }
@@ -915,8 +921,11 @@ public:
     state_->async_start();
   }
 
-  void async_stop() const {
-    state_->async_stop();
+  // Completion runs on the dispatcher after session_ended for the sessions
+  // closed by this stop. Keep this object, its subscriptions, and the running
+  // dispatcher alive until completion.
+  void async_stop(std::function<void()> completion = {}) const {
+    state_->async_stop(std::move(completion));
   }
 
   // Submit to a peer reported through peer_connected. Congestion closes only

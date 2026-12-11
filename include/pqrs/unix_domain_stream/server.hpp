@@ -119,13 +119,17 @@ public:
   }
 
   void async_start() {
-    enqueue_to_dispatcher([this] {
+    std::lock_guard lock(submission_mutex_);
+    enqueue_to_dispatcher([this, stop_generation = stop_generation_] {
       notification_scope_.start();
-      bind();
+      bind(stop_generation);
     });
   }
 
   void async_stop(std::function<void()> completion = {}) {
+    std::lock_guard lock(submission_mutex_);
+    ++stop_generation_;
+    accepting_submissions_ = false;
     enqueue_to_dispatcher([this, completion = std::move(completion)]() mutable {
       stop(std::move(completion));
     });
@@ -245,22 +249,30 @@ private:
       return submission_result::permanent_failure;
     }
 
+    std::shared_ptr<impl::peer> peer;
+    std::lock_guard lock(submission_mutex_);
+    if (!accepting_submissions_) {
+      return submission_result::permanent_failure;
+    }
+
     auto target = find_submission_target(id);
-    auto peer = target.lock();
+    peer = target.lock();
     if (!peer || peer->closed_on_executor()) {
       return submission_result::permanent_failure;
     }
     return send_submissions_.post(
         io_ctx_, data,
-        [weak_self = weak_from_this(), id, target, session = peer->get_session_id(), function = std::move(function)](const auto& data) mutable {
-          if (auto self = weak_self.lock()) {
-            auto peer = target.lock();
-            auto current = self->peers_.find(id);
-            if (!peer || current == self->peers_.end() || current->second.get() != peer || !peer->is_open()) {
-              peer.reset();
+        [&] {
+          return [weak_self = weak_from_this(), id, target, session = peer->get_session_id(), function = std::move(function)](const auto& data) mutable {
+            if (auto self = weak_self.lock()) {
+              auto peer = target.lock();
+              auto current = self->peers_.find(id);
+              if (!peer || current == self->peers_.end() || current->second.get() != peer || !peer->is_open()) {
+                peer.reset();
+              }
+              function(*self, peer, data, session);
             }
-            function(*self, peer, data, session);
-          }
+          };
         },
         [&] {
           return peer->send_queue_congested();
@@ -316,17 +328,28 @@ private:
   }
 
   // This method is executed in the dispatcher thread.
-  void bind() {
+  void bind(std::optional<uint64_t> restart_after = std::nullopt) {
     auto weak_self = weak_from_this();
     auto notification_token = notification_scope_.capture();
 
     asio::post(
         io_ctx_,
-        [weak_self, notification_token] {
+        [weak_self, notification_token, restart_after] {
           auto self = weak_self.lock();
-          if (!self ||
-              !self->notification_scope_.is_current(notification_token) ||
-              self->acceptor_) {
+          if (!self || !self->notification_scope_.is_current(notification_token)) {
+            return;
+          }
+
+          if (restart_after) {
+            // A previous stop has now removed its peers from the I/O state.
+            // A later stop request must keep submissions closed.
+            std::lock_guard lock(self->submission_mutex_);
+            if (self->stop_generation_ == *restart_after) {
+              self->accepting_submissions_ = true;
+            }
+          }
+
+          if (self->acceptor_) {
             return;
           }
 
@@ -846,6 +869,10 @@ private:
 
   notification_scope notification_scope_{*this};
   asio::io_context& io_ctx_{runtime::get_io_context()};
+  // Serializes submission through I/O queue insertion with lifecycle requests.
+  std::mutex submission_mutex_;
+  uint64_t stop_generation_{0};
+  bool accepting_submissions_{true};
   send_submission_queue send_submissions_{options_.common_parameters.max_pending_send_count,
                                           options_.common_parameters.max_pending_send_bytes};
   const not_null_shared_ptr_t<std::atomic_size_t> pending_receive_count_{std::make_shared<std::atomic_size_t>(0)};
@@ -922,8 +949,8 @@ public:
   }
 
   // Completion runs on the dispatcher after session_ended for the sessions
-  // closed by this stop. Keep this object, its subscriptions, and the running
-  // dispatcher alive until completion.
+  // closed by this stop. Submissions are rejected until the next start.
+  // Keep this object, its subscriptions, and the dispatcher alive until completion.
   void async_stop(std::function<void()> completion = {}) const {
     state_->async_stop(std::move(completion));
   }

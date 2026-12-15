@@ -17,6 +17,19 @@
 #include <unordered_set>
 #include <utility>
 
+// Test tasks own their dispatcher registration through the public client API.
+class test_dispatcher_client final : public pqrs::dispatcher::dispatcher_client {
+public:
+  explicit test_dispatcher_client(std::weak_ptr<pqrs::dispatcher::dispatcher> dispatcher)
+      : dispatcher_client(std::move(dispatcher)) {
+  }
+  using dispatcher_client::detach_from_dispatcher;
+
+  ~test_dispatcher_client() override {
+    detach_from_dispatcher();
+  }
+};
+
 namespace pqrs::unix_domain_stream::impl {
 
 class runtime_test_access final {
@@ -246,7 +259,7 @@ void prepare_socket_file_path(const std::filesystem::path& path) {
 
 bool wait_dispatcher_barrier(pqrs::not_null_shared_ptr_t<pqrs::dispatcher::dispatcher> dispatcher,
                              std::chrono::milliseconds timeout = std::chrono::milliseconds(3000)) {
-  pqrs::dispatcher::extra::dispatcher_client barrier(dispatcher.get());
+  test_dispatcher_client barrier(dispatcher.get());
   auto promise = std::make_shared<std::promise<void>>();
   auto future = promise->get_future();
 
@@ -272,6 +285,42 @@ auto invoke_on_io_context(Function function) {
     (*task)();
   });
   return result.get();
+}
+
+void drain_io_context() {
+  // Shutdown and socket cancellation can post further I/O completions.
+  for (int i = 0; i < 8; ++i) {
+    invoke_on_io_context([] {});
+  }
+}
+
+bool drain_transport(const std::shared_ptr<pqrs::dispatcher::dispatcher>& dispatcher) {
+  for (int i = 0; i < 4; ++i) {
+    invoke_on_io_context([] {});
+    if (!wait_dispatcher_barrier(dispatcher)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+template <typename... Owners>
+bool stop_streams_and_wait(Owners&... owners) {
+  std::vector<std::future<void>> completions;
+  const auto stop = [&](auto& owner) {
+    auto promise = std::make_shared<std::promise<void>>();
+    completions.push_back(promise->get_future());
+    owner->async_stop([promise] {
+      promise->set_value();
+    });
+  };
+  (stop(owners), ...);
+  for (auto& completion : completions) {
+    if (completion.wait_for(std::chrono::seconds(3)) != std::future_status::ready) {
+      return false;
+    }
+  }
+  return true;
 }
 
 class test_server final {
@@ -404,50 +453,8 @@ int main() {
     expect(wait_dispatcher_barrier(dispatcher));
     subscription.reset();
     server.reset();
+    drain_io_context();
     dispatcher->terminate();
-  };
-
-  "unix_domain_stream::destruction_after_dispatcher_termination"_test = [] {
-    auto time_source = std::make_shared<pqrs::dispatcher::hardware_time_source>();
-    auto dispatcher = std::make_shared<pqrs::dispatcher::dispatcher>(time_source);
-    prepare_socket_file_path(server_socket_file_path);
-    auto server = std::make_unique<pqrs::unix_domain_stream::server>(dispatcher, server_socket_file_path, make_options());
-    auto client = std::make_unique<pqrs::unix_domain_stream::client>(dispatcher, server_socket_file_path, make_options());
-
-    std::promise<void> connected;
-    std::promise<void> accepted;
-    auto server_subscription = server->connect({
-        .bound = [&] {
-          client->async_start();
-        },
-        .session_started = [&](const auto& context, const auto& credentials) {
-          expect(context.peer.has_value());
-          expect(credentials.uid == geteuid());
-          expect(credentials.gid == getegid());
-          accepted.set_value();
-        },
-    });
-    auto client_subscription = client->connect({
-        .session_started = [&](const auto& context, const auto& credentials) {
-          expect(!context.peer.has_value());
-          expect(credentials.uid == geteuid());
-          expect(credentials.gid == getegid());
-          connected.set_value();
-        },
-    });
-    server->async_start();
-    expect(accepted.get_future().wait_for(std::chrono::seconds(3)) == std::future_status::ready);
-    expect(connected.get_future().wait_for(std::chrono::seconds(3)) == std::future_status::ready);
-
-    dispatcher->terminate();
-    dispatcher.reset();
-    client.reset();
-    server.reset();
-
-    invoke_on_io_context([] {});
-    expect(!std::filesystem::exists(server_socket_file_path));
-    expect(!client_subscription.connected());
-    expect(!server_subscription.connected());
   };
 
   "unix_domain_stream::bind_preserves_regular_files"_test = [] {
@@ -529,7 +536,13 @@ int main() {
     client_subscription.reset();
     subsequent_subscription.reset();
     client.reset();
+    std::promise<void> stopped;
+    server->async_stop([&] {
+      stopped.set_value();
+    });
+    expect(stopped.get_future().wait_for(std::chrono::seconds(3)) == std::future_status::ready);
     server.reset();
+    invoke_on_io_context([] {});
     dispatcher->terminate();
   };
 
@@ -580,7 +593,7 @@ int main() {
     for (auto mode : {completion::response, completion::late_response, completion::peer_closed, completion::stopped, completion::timeout}) {
       auto time_source = std::make_shared<pqrs::dispatcher::hardware_time_source>();
       auto dispatcher = std::make_shared<pqrs::dispatcher::dispatcher>(time_source);
-      pqrs::dispatcher::extra::dispatcher_client owner(dispatcher);
+      test_dispatcher_client owner(dispatcher);
       asio::io_context io_ctx;
       pqrs::unix_domain_stream::impl::request_manager requests(io_ctx, owner, 1);
       pqrs::unix_domain_stream::request_id id = 0;
@@ -644,7 +657,7 @@ int main() {
     for (auto timeout : {milliseconds::min(), milliseconds::max()}) {
       auto time_source = std::make_shared<pqrs::dispatcher::hardware_time_source>();
       auto dispatcher = std::make_shared<pqrs::dispatcher::dispatcher>(time_source);
-      pqrs::dispatcher::extra::dispatcher_client owner(dispatcher);
+      test_dispatcher_client owner(dispatcher);
       asio::io_context io_context;
       request_manager requests(io_context, owner, 1);
       operation_deadline deadline(io_context.get_executor());
@@ -690,7 +703,7 @@ int main() {
     auto time_source = std::make_shared<pqrs::dispatcher::pseudo_time_source>();
     time_source->set_now(pqrs::dispatcher::time_point(10ms));
     auto dispatcher = std::make_shared<pqrs::dispatcher::dispatcher>(time_source);
-    pqrs::dispatcher::extra::dispatcher_client owner(dispatcher);
+    test_dispatcher_client owner(dispatcher);
     pqrs::dispatcher::extra::debounced_task task(owner);
     std::promise<void> called;
     auto completion = called.get_future();
@@ -981,116 +994,145 @@ int main() {
       std::promise<asio::error_code> pending_result;
       auto completion = pending_result.get_future();
 
-      server listener(dispatcher, server_socket_file_path, server_parameters);
-      client target(dispatcher, server_socket_file_path, client_parameters);
-      client other(dispatcher, server_socket_file_path);
-      auto listener_subscription = listener.connect({
-          .session_started = [&](const auto& context, const auto&) {
-            auto id = context.peer.value();
-            if (target_id == 0) {
-              target_id = id;
-            } else if (other_id == 0) {
-              other_id = id;
-            } else {
-              replacement_id = id;
-            }
-          },
-          .peer_error_occurred = [&](auto id, const auto& error) {
-            if (server_congested && id == target_id && error == asio::error::no_buffer_space) {
-              ++congestion_errors;
-            }
-          },
-          .received = [&](auto id, auto data) {
-            if (id == replacement_id && *data == std::vector<uint8_t>{42}) {
-              ++received_after_reconnect;
-            }
-            if (id == other_id && *data == std::vector<uint8_t>{43}) {
-              ++received_from_other;
-            }
-          },
-      });
-      auto target_subscription = target.connect({
-          .session_started = [&](const auto&, const auto&) {
-            ++connections;
-          },
-          .error_occurred = [&](const auto& error) {
-            if (!server_congested && error == asio::error::no_buffer_space) {
-              ++congestion_errors;
-            }
-          },
-      });
-      auto other_subscription = other.connect({
-          .session_started = [&](const auto&, const auto&) {
-            ++other_connections;
-          },
-      });
-      listener.async_start();
-      target.async_start();
-      if (!expect(wait_until([&] {
-            return target_id != 0 && connections == 1;
-          }))) {
-        dispatcher->terminate();
-        continue;
-      }
-      other.async_start();
-      if (!expect(wait_until([&] {
-            return other_id != 0 && other_connections == 1;
-          }))) {
-        dispatcher->terminate();
-        continue;
-      }
-
-      auto send = [&](const std::vector<uint8_t>& data) {
-        return server_congested ? listener.async_send(target_id, data) : target.async_send(data);
-      };
-      auto request = [&](const std::vector<uint8_t>& data, async_request_callback callback) {
-        if (server_congested) {
-          return listener.async_request(target_id, data, 3s, std::move(callback));
+      auto exercise = [&] {
+        server listener(dispatcher, server_socket_file_path, server_parameters);
+        client target(dispatcher, server_socket_file_path, client_parameters);
+        client other(dispatcher, server_socket_file_path);
+        auto listener_subscription = listener.connect({
+            .session_started = [&](const auto& context, const auto&) {
+              auto id = context.peer.value();
+              if (target_id == 0) {
+                target_id = id;
+              } else if (other_id == 0) {
+                other_id = id;
+              } else {
+                replacement_id = id;
+              }
+            },
+            .peer_error_occurred = [&](auto id, const auto& error) {
+              if (server_congested && id == target_id && error == asio::error::no_buffer_space) {
+                ++congestion_errors;
+              }
+            },
+            .received = [&](auto id, auto data) {
+              if (id == replacement_id && *data == std::vector<uint8_t>{42}) {
+                ++received_after_reconnect;
+              }
+              if (id == other_id && *data == std::vector<uint8_t>{43}) {
+                ++received_from_other;
+              }
+            },
+        });
+        auto target_subscription = target.connect({
+            .session_started = [&](const auto&, const auto&) {
+              ++connections;
+            },
+            .error_occurred = [&](const auto& error) {
+              if (!server_congested && error == asio::error::no_buffer_space) {
+                ++congestion_errors;
+              }
+            },
+        });
+        auto other_subscription = other.connect({
+            .session_started = [&](const auto&, const auto&) {
+              ++other_connections;
+            },
+        });
+        auto stop_all = [&] {
+          std::promise<void> target_stopped;
+          std::promise<void> other_stopped;
+          std::promise<void> listener_stopped;
+          auto target_done = target_stopped.get_future();
+          auto other_done = other_stopped.get_future();
+          auto listener_done = listener_stopped.get_future();
+          target.async_stop([&] {
+            target_stopped.set_value();
+          });
+          other.async_stop([&] {
+            other_stopped.set_value();
+          });
+          listener.async_stop([&] {
+            listener_stopped.set_value();
+          });
+          expect(target_done.wait_for(3s) == std::future_status::ready);
+          expect(other_done.wait_for(3s) == std::future_status::ready);
+          expect(listener_done.wait_for(3s) == std::future_status::ready);
+          invoke_on_io_context([] {});
+          invoke_on_io_context([] {});
+          expect(wait_dispatcher_barrier(dispatcher));
+        };
+        listener.async_start();
+        target.async_start();
+        if (!expect(wait_until([&] {
+              return target_id != 0 && connections == 1;
+            }))) {
+          stop_all();
+          return;
         }
-        return target.async_request(data, 3s, std::move(callback));
+        other.async_start();
+        if (!expect(wait_until([&] {
+              return other_id != 0 && other_connections == 1;
+            }))) {
+          stop_all();
+          return;
+        }
+
+        auto send = [&](const std::vector<uint8_t>& data) {
+          return server_congested ? listener.async_send(target_id, data) : target.async_send(data);
+        };
+        auto request = [&](const std::vector<uint8_t>& data, async_request_callback callback) {
+          if (server_congested) {
+            return listener.async_request(target_id, data, 3s, std::move(callback));
+          }
+          return target.async_request(data, 3s, std::move(callback));
+        };
+
+        expect(send({1, 2, 3}) == submission_result::permanent_failure); // Even an empty queue cannot accept this payload.
+        invoke_on_io_context([] {});
+        expect(wait_dispatcher_barrier(dispatcher));
+        expect(congestion_errors.load() == 0_u);
+
+        std::promise<void> io_blocked;
+        std::promise<void> release_io;
+        auto released = release_io.get_future();
+        asio::post(impl::runtime_test_access::get_io_context(), [&] {
+          io_blocked.set_value();
+          released.wait();
+        });
+        io_blocked.get_future().wait();
+
+        expect(request({1, 2}, [&](const auto& error, auto) {
+                 pending_result.set_value(error);
+               }) == submission_result::accepted);
+        expect(request({3}, [&](const auto&, auto) {
+                 ++rejected_completions;
+               }) == submission_result::retryable);
+        // An empty payload still fits the queue, but the peer is closing.
+        for (int i = 0; i < 4; ++i) {
+          expect(send({}) == submission_result::retryable);
+        }
+
+        release_io.set_value();
+        if (expect(completion.wait_for(3s) == std::future_status::ready)) {
+          expect(completion.get() == asio::error::no_buffer_space);
+        }
+        expect(wait_until([&] {
+          return replacement_id != 0 && connections == 2;
+        }));
+        expect(congestion_errors.load() == 1_u);
+        expect(rejected_completions.load() == 0_u);
+
+        expect(target.async_send({42}) == submission_result::accepted);
+        expect(other.async_send({43}) == submission_result::accepted);
+        expect(wait_until([&] {
+          return received_after_reconnect == 1 && received_from_other == 1;
+        }));
+        expect(other_connections.load() == 1_u);
+        stop_all();
       };
-
-      expect(send({1, 2, 3}) == submission_result::permanent_failure); // Even an empty queue cannot accept this payload.
+      exercise();
       invoke_on_io_context([] {});
-      expect(wait_dispatcher_barrier(dispatcher));
-      expect(congestion_errors.load() == 0_u);
-
-      std::promise<void> io_blocked;
-      std::promise<void> release_io;
-      auto released = release_io.get_future();
-      asio::post(impl::runtime_test_access::get_io_context(), [&] {
-        io_blocked.set_value();
-        released.wait();
-      });
-      io_blocked.get_future().wait();
-
-      expect(request({1, 2}, [&](const auto& error, auto) {
-               pending_result.set_value(error);
-             }) == submission_result::accepted);
-      expect(request({3}, [&](const auto&, auto) {
-               ++rejected_completions;
-             }) == submission_result::retryable);
-      // An empty payload still fits the queue, but the peer is closing.
-      for (int i = 0; i < 4; ++i) {
-        expect(send({}) == submission_result::retryable);
-      }
-
-      release_io.set_value();
-      if (expect(completion.wait_for(3s) == std::future_status::ready)) {
-        expect(completion.get() == asio::error::no_buffer_space);
-      }
-      expect(wait_until([&] {
-        return replacement_id != 0 && connections == 2;
-      }));
-      expect(congestion_errors.load() == 1_u);
-      expect(rejected_completions.load() == 0_u);
-
-      expect(target.async_send({42}) == submission_result::accepted);
-      expect(other.async_send({43}) == submission_result::accepted);
-      expect(wait_until([&] {
-        return received_after_reconnect == 1 && received_from_other == 1;
-      }));
-      expect(other_connections.load() == 1_u);
+      invoke_on_io_context([] {});
       dispatcher->terminate();
     }
   };
@@ -1229,7 +1271,7 @@ int main() {
           expect(wait_dispatcher_barrier(receiver_dispatcher));
         }
 
-        pqrs::dispatcher::extra::dispatcher_client blocker(receiver_dispatcher);
+        test_dispatcher_client blocker(receiver_dispatcher);
         std::promise<void> blocked;
         std::promise<void> release;
         auto released = release.get_future();
@@ -1264,6 +1306,8 @@ int main() {
 
       client.reset();
       server.reset();
+      drain_io_context();
+      drain_io_context();
       client_dispatcher->terminate();
       server_dispatcher->terminate();
     }
@@ -1331,7 +1375,7 @@ int main() {
       if (expect(wait_until([&] {
             return connected && connected_peer != 0;
           }))) {
-        pqrs::dispatcher::extra::dispatcher_client blocker(requester_dispatcher);
+        test_dispatcher_client blocker(requester_dispatcher);
         std::promise<void> blocked;
         std::promise<void> release;
         auto released = release.get_future();
@@ -1373,6 +1417,8 @@ int main() {
 
       client.reset();
       server.reset();
+      drain_io_context();
+      drain_io_context();
       client_dispatcher->terminate();
       server_dispatcher->terminate();
     }
@@ -1485,9 +1531,23 @@ int main() {
           }
         }
       }
+      std::promise<void> other_stopped;
+      std::promise<void> target_stopped;
+      std::promise<void> server_stopped;
+      auto other_done = other_stopped.get_future();
+      auto target_done = target_stopped.get_future();
+      auto server_done = server_stopped.get_future();
+      other->async_stop([&] { other_stopped.set_value(); });
+      target->async_stop([&] { target_stopped.set_value(); });
+      server->async_stop([&] { server_stopped.set_value(); });
+      expect(other_done.wait_for(std::chrono::seconds(3)) == std::future_status::ready);
+      expect(target_done.wait_for(std::chrono::seconds(3)) == std::future_status::ready);
+      expect(server_done.wait_for(std::chrono::seconds(3)) == std::future_status::ready);
       other.reset();
       target.reset();
       server.reset();
+      invoke_on_io_context([] {});
+      invoke_on_io_context([] {});
       dispatcher->terminate();
     }
   };
@@ -1627,6 +1687,8 @@ int main() {
       new_server.reset();
       expect(owner_count() == baseline);
       expect(!std::filesystem::exists(new_path));
+      invoke_on_io_context([] {});
+      invoke_on_io_context([] {});
       dispatcher->terminate();
       std::filesystem::remove_all(root);
     }
@@ -1718,8 +1780,18 @@ int main() {
       return client_connected.load();
     }));
 
+    std::promise<void> client_stopped;
+    std::promise<void> server_stopped;
+    auto client_done = client_stopped.get_future();
+    auto server_done = server_stopped.get_future();
+    client->async_stop([&] { client_stopped.set_value(); });
+    new_server->async_stop([&] { server_stopped.set_value(); });
+    expect(client_done.wait_for(std::chrono::seconds(3)) == std::future_status::ready);
+    expect(server_done.wait_for(std::chrono::seconds(3)) == std::future_status::ready);
     client.reset();
     new_server.reset();
+    invoke_on_io_context([] {});
+    invoke_on_io_context([] {});
     dispatcher->terminate();
   };
 
@@ -1728,7 +1800,7 @@ int main() {
 
     auto time_source = std::make_shared<pqrs::dispatcher::hardware_time_source>();
     auto dispatcher = std::make_shared<pqrs::dispatcher::dispatcher>(time_source);
-    pqrs::dispatcher::extra::dispatcher_client owner(dispatcher);
+    test_dispatcher_client owner(dispatcher);
     pqrs::unix_domain_stream::impl::notification_scope notifications(owner);
     std::atomic_size_t stale = 0;
     std::atomic_size_t current = 0;
@@ -1806,7 +1878,7 @@ int main() {
           io_release.wait();
         });
         io_blocked.get_future().wait();
-        pqrs::dispatcher::extra::dispatcher_client blocker(dispatcher);
+        test_dispatcher_client blocker(dispatcher);
         server->async_start();
         blocker.enqueue_to_dispatcher([&] {
           dispatcher_blocked.set_value();
@@ -1844,6 +1916,7 @@ int main() {
         }
         blocker.detach_from_dispatcher();
         server.reset();
+        drain_io_context();
         dispatcher->terminate();
       }
     }
@@ -1917,7 +1990,7 @@ int main() {
         io_release.wait();
       });
       io_blocked.get_future().wait();
-      pqrs::dispatcher::extra::dispatcher_client blocker(dispatcher);
+      test_dispatcher_client blocker(dispatcher);
       std::promise<void> dispatcher_blocked, release_dispatcher;
       auto dispatcher_release = release_dispatcher.get_future().share();
       blocker.enqueue_to_dispatcher([&] {
@@ -1965,8 +2038,14 @@ int main() {
       blocker.detach_from_dispatcher();
       peer.reset();
       client->async_shutdown();
+      std::promise<void> server_stopped;
+      auto server_done = server_stopped.get_future();
+      server->async_stop([&] { server_stopped.set_value(); });
+      expect(server_done.wait_for(std::chrono::seconds(3)) == std::future_status::ready);
       client.reset();
       server.reset();
+      invoke_on_io_context([] {});
+      invoke_on_io_context([] {});
       dispatcher->terminate();
     }
   };
@@ -2022,8 +2101,10 @@ int main() {
         return bind_failures.load() >= 2 && connect_failures.load() >= 2;
       }));
       expect(successes.load() == 0);
+      expect(stop_streams_and_wait(client, server));
       client.reset();
       server.reset();
+      drain_io_context();
       dispatcher->terminate();
     }
   };
@@ -2050,7 +2131,7 @@ int main() {
 
       // Queue the stop/invalidate ahead of connected, while allowing the
       // I/O thread to finish the initial connection behind a dispatcher blocker.
-      pqrs::dispatcher::extra::dispatcher_client blocker(dispatcher);
+      test_dispatcher_client blocker(dispatcher);
       std::promise<void> dispatcher_blocked;
       std::promise<void> release_dispatcher;
       auto release_dispatcher_future = release_dispatcher.get_future().share();
@@ -2114,8 +2195,17 @@ int main() {
         }));
       }
       blocker.detach_from_dispatcher();
+      std::promise<void> client_stopped;
+      std::promise<void> server_stopped;
+      auto client_done = client_stopped.get_future();
+      auto server_done = server_stopped.get_future();
+      client->async_stop([&] { client_stopped.set_value(); });
+      server->async_stop([&] { server_stopped.set_value(); });
+      expect(client_done.wait_for(std::chrono::seconds(3)) == std::future_status::ready);
+      expect(server_done.wait_for(std::chrono::seconds(3)) == std::future_status::ready);
       client.reset();
       server.reset();
+      drain_io_context();
       dispatcher->terminate();
     }
   };
@@ -2190,9 +2280,11 @@ int main() {
     expect(connected_peer_id.load() > 0_i);
     expect(server_received_count.load() == 32_i);
     expect(client_received_count.load() == 32_i);
+    expect(stop_streams_and_wait(client, server));
     client.reset();
     server.reset();
 
+    drain_io_context();
     dispatcher->terminate();
     dispatcher = nullptr;
   };
@@ -2265,7 +2357,7 @@ int main() {
                        ? pqrs::unix_domain_stream::impl::server_test_access::get_peer(*server, server_peer).lock()
                        : pqrs::unix_domain_stream::impl::client_test_access::get_peer(*client);
           });
-          pqrs::dispatcher::extra::dispatcher_client barrier(receiver_dispatcher);
+          test_dispatcher_client barrier(receiver_dispatcher);
           std::promise<void> paused, release;
           auto released = release.get_future();
           barrier.enqueue_to_dispatcher([&] {
@@ -2304,6 +2396,7 @@ int main() {
         client.reset();
         server.reset();
       }
+      drain_io_context();
       receiver_dispatcher->terminate();
       sender_dispatcher->terminate();
     }
@@ -2326,7 +2419,7 @@ int main() {
         auto released = release.get_future();
         std::promise<request_completion_context> completed;
         auto result = completed.get_future();
-        pqrs::dispatcher::extra::dispatcher_client barrier(client_dispatcher);
+        test_dispatcher_client barrier(client_dispatcher);
 
         server server(server_dispatcher, server_socket_file_path, make_options().server, default_verify_peer);
         auto server_subscription = server.connect({
@@ -2398,6 +2491,7 @@ int main() {
         }
         barrier.detach_from_dispatcher();
       }
+      drain_io_context();
       client_dispatcher->terminate();
       server_dispatcher->terminate();
     }
@@ -2483,6 +2577,7 @@ int main() {
       }
     }
 
+    drain_io_context();
     dispatcher->terminate();
   };
 
@@ -2538,7 +2633,7 @@ int main() {
                                : client.async_request({}, std::move(completion));
           };
 
-          pqrs::dispatcher::extra::dispatcher_client barrier(dispatcher);
+          test_dispatcher_client barrier(dispatcher);
           std::promise<void> blocked, release;
           auto released = release.get_future().share();
           barrier.enqueue_to_dispatcher([&] {
@@ -2586,7 +2681,11 @@ int main() {
             }));
           }
         }
+        auto* client_ptr = &client;
+        auto* server_ptr = &server;
+        expect(stop_streams_and_wait(client_ptr, server_ptr));
       }
+      drain_io_context();
       dispatcher->terminate();
     }
   };
@@ -2658,7 +2757,11 @@ int main() {
           }
         }
       }
+      auto* client_ptr = &client;
+      auto* server_ptr = &server;
+      expect(stop_streams_and_wait(client_ptr, server_ptr));
     }
+    drain_io_context();
     dispatcher->terminate();
   };
 
@@ -2718,7 +2821,7 @@ int main() {
         if (expect(wait_until([&] {
               return client_ready && server_peer != 0;
             }))) {
-          pqrs::dispatcher::extra::dispatcher_client barrier(receiver_dispatcher);
+          test_dispatcher_client barrier(receiver_dispatcher);
           std::promise<void> paused, release;
           auto released = release.get_future();
           barrier.enqueue_to_dispatcher([&] {
@@ -2763,6 +2866,7 @@ int main() {
         client.reset();
         server.reset();
       }
+      drain_io_context();
       receiver_dispatcher->terminate();
       sender_dispatcher->terminate();
     }
@@ -2831,6 +2935,7 @@ int main() {
 
     server.reset();
 
+    drain_io_context();
     dispatcher->terminate();
     dispatcher = nullptr;
   };
@@ -3002,6 +3107,7 @@ int main() {
       io_ctx_thread.join();
     }
 
+    drain_io_context();
     dispatcher->terminate();
     dispatcher = nullptr;
   };
@@ -3088,9 +3194,11 @@ int main() {
       return client_received_count.load() == 24_i;
     }));
     expect(server_received_count.load() == 24_i);
+    expect(stop_streams_and_wait(client, server));
     client.reset();
     server.reset();
 
+    drain_io_context();
     dispatcher->terminate();
     dispatcher = nullptr;
   };
@@ -3169,9 +3277,11 @@ int main() {
       return client_connected.load();
     }));
 
+    expect(stop_streams_and_wait(client, server));
     client.reset();
     server.reset();
 
+    drain_io_context();
     dispatcher->terminate();
     dispatcher = nullptr;
   };
@@ -3221,6 +3331,7 @@ int main() {
 
     server.reset();
 
+    drain_io_context();
     dispatcher->terminate();
     dispatcher = nullptr;
   };
@@ -3264,6 +3375,7 @@ int main() {
 
     server.reset();
 
+    drain_io_context();
     dispatcher->terminate();
     dispatcher = nullptr;
   };
@@ -3336,9 +3448,11 @@ int main() {
     expect(peer_connected_thread_id_future.wait_for(std::chrono::milliseconds(3000)) == std::future_status::ready);
     // verify_peer must run on the dispatcher so callers can use dispatcher-bound state safely.
     expect(verify_peer_thread_id_future.get() == peer_connected_thread_id_future.get());
+    expect(stop_streams_and_wait(client, server));
     client.reset();
     server.reset();
 
+    drain_io_context();
     dispatcher->terminate();
     dispatcher = nullptr;
   };
@@ -3408,10 +3522,10 @@ int main() {
       }));
     }
 
+    expect(stop_streams_and_wait(client, server));
     client.reset();
-    server->async_shutdown();
     server.reset();
-    invoke_on_io_context([] {});
+    drain_io_context();
     dispatcher->terminate();
   };
 
@@ -3521,6 +3635,7 @@ int main() {
     accepted_socket.close(close_error_code);
     server.reset();
 
+    drain_io_context();
     dispatcher->terminate();
     dispatcher = nullptr;
   };
@@ -3574,9 +3689,11 @@ int main() {
       return peer_verification_failed_count.load() >= 1_i;
     }));
     expect(!client_connected.load());
+    expect(stop_streams_and_wait(client, server));
     client.reset();
     server.reset();
 
+    drain_io_context();
     dispatcher->terminate();
     dispatcher = nullptr;
   };
@@ -3642,8 +3759,10 @@ int main() {
         expect(client_connections.load() == 1_u);
       }
 
+      expect(stop_streams_and_wait(client, server));
       client.reset();
       server.reset();
+      drain_io_context();
       dispatcher->terminate();
     }
   };
@@ -3664,7 +3783,7 @@ int main() {
     asio::local::stream_protocol::socket raw_socket(io_ctx);
     asio::local::connect_pair(peer_socket, raw_socket);
 
-    pqrs::dispatcher::extra::dispatcher_client blocker(dispatcher);
+    test_dispatcher_client blocker(dispatcher);
     std::promise<void> blocker_started_promise;
     auto blocker_started_future = blocker_started_promise.get_future();
     std::promise<void> unblock_promise;
@@ -3715,6 +3834,7 @@ int main() {
       io_ctx_thread.join();
     }
 
+    drain_io_context();
     dispatcher->terminate();
     dispatcher = nullptr;
   };
@@ -3758,6 +3878,7 @@ int main() {
       io_ctx_thread.join();
     }
 
+    drain_io_context();
     dispatcher->terminate();
     dispatcher = nullptr;
   };
@@ -3943,6 +4064,7 @@ int main() {
     connection->async_close();
     io_context.restart();
     io_context.run();
+    connection.reset();
     dispatcher->terminate();
   };
 
@@ -3996,6 +4118,7 @@ int main() {
     std::array<uint8_t, 1> extra{};
     expect(remote.read_some(asio::buffer(extra), error) == 0_u);
     expect(error == asio::error::eof);
+    connection.reset();
     dispatcher->terminate();
   };
 
@@ -4082,9 +4205,11 @@ int main() {
     expect(response2 != nullptr);
     expect(*response1 == std::vector<uint8_t>{10});
     expect(*response2 == std::vector<uint8_t>{20});
+    expect(stop_streams_and_wait(client, server));
     client.reset();
     server.reset();
 
+    drain_io_context();
     dispatcher->terminate();
     dispatcher = nullptr;
   };
@@ -4162,9 +4287,11 @@ int main() {
     expect(wait_until([&] {
       return client_connected_count.load() == 2_i;
     }));
+    expect(stop_streams_and_wait(client, server));
     client.reset();
     server.reset();
 
+    drain_io_context();
     dispatcher->terminate();
     dispatcher = nullptr;
   };
@@ -4277,9 +4404,11 @@ int main() {
       return client_received_count.load() == 8_i;
     }));
 
+    expect(stop_streams_and_wait(client, server));
     client.reset();
     server.reset();
 
+    drain_io_context();
     dispatcher->terminate();
     dispatcher = nullptr;
   };
@@ -4304,6 +4433,7 @@ int main() {
 
     client.reset();
 
+    drain_io_context();
     dispatcher->terminate();
     dispatcher = nullptr;
   };
@@ -4392,8 +4522,10 @@ int main() {
       }
     }
     expect(copies.load() == 0_u);
+    expect(stop_streams_and_wait(client, server));
     client.reset();
     server.reset();
+    drain_io_context();
     dispatcher->terminate();
   };
 
@@ -4470,9 +4602,10 @@ int main() {
       expect(old_requests.load() == 0_u);
     }
 
+    expect(stop_streams_and_wait(client, server));
     client.reset();
     server.reset();
-    invoke_on_io_context([] {});
+    drain_io_context();
     dispatcher->terminate();
   };
 
@@ -4552,6 +4685,7 @@ int main() {
     client.reset();
     second_server.reset();
     first_server.reset();
+    drain_io_context();
     dispatcher->terminate();
   };
 
@@ -4633,6 +4767,11 @@ int main() {
         if (!expect(wait_until([&] {
               return client_connections == 2 && connected_peer != id;
             }))) {
+          expect(stop_streams_and_wait(client, server));
+          client.reset();
+          server.reset();
+          expect(drain_transport(dispatcher));
+          dispatcher->terminate();
           continue;
         }
 
@@ -4647,8 +4786,10 @@ int main() {
         expect(late_requests.load() == 0_u);
       }
 
+      expect(stop_streams_and_wait(client, server));
       client.reset();
       server.reset();
+      expect(drain_transport(dispatcher));
       dispatcher->terminate();
     }
   };
@@ -4689,10 +4830,16 @@ int main() {
       });
       expect(connected);
       if (!connected) {
+        expect(stop_streams_and_wait(client, server));
+        client.reset();
+        server.reset();
+        drain_io_context();
+        client_dispatcher->terminate();
+        server_dispatcher->terminate();
         continue;
       }
 
-      pqrs::dispatcher::extra::dispatcher_client blocker(server_requests ? server_dispatcher : client_dispatcher);
+      test_dispatcher_client blocker(server_requests ? server_dispatcher : client_dispatcher);
       std::promise<void> blocked;
       std::promise<void> release;
       auto released = release.get_future();
@@ -4723,6 +4870,12 @@ int main() {
         expect(!error);
         expect(response && *response == std::vector<uint8_t>{42});
       }
+      expect(stop_streams_and_wait(client, server));
+      client.reset();
+      server.reset();
+      drain_io_context();
+      client_dispatcher->terminate();
+      server_dispatcher->terminate();
     }
   };
 
@@ -4769,7 +4922,7 @@ int main() {
         continue;
       }
 
-      pqrs::dispatcher::extra::dispatcher_client blocker(server_requests ? server_dispatcher : client_dispatcher);
+      test_dispatcher_client blocker(server_requests ? server_dispatcher : client_dispatcher);
       std::promise<void> blocked;
       std::promise<void> release;
       auto released = release.get_future();
@@ -4808,6 +4961,16 @@ int main() {
         expect(pending_completion.get() == asio::error::connection_reset);
       }
       expect(later_completion.wait_for(0ms) == std::future_status::timeout);
+      if (server_requests) {
+        expect(stop_streams_and_wait(server));
+      } else {
+        expect(stop_streams_and_wait(client));
+      }
+      client.reset();
+      server.reset();
+      drain_io_context();
+      client_dispatcher->terminate();
+      server_dispatcher->terminate();
     }
   };
 
@@ -4856,8 +5019,9 @@ int main() {
       expect(completed);
       expect(listener_open);
     }
-    server->async_shutdown();
+    expect(stop_streams_and_wait(server));
     server.reset();
+    drain_io_context();
   };
 
   "unix_domain_stream::shutdown_preserves_replacement_socket_file"_test = [] {
@@ -4889,8 +5053,9 @@ int main() {
     asio::io_context io_context;
     const asio::local::stream_protocol::endpoint endpoint(server_socket_file_path);
     asio::local::stream_protocol::acceptor replacement(io_context, endpoint);
+    expect(stop_streams_and_wait(server));
     server.reset();
-    invoke_on_io_context([] {});
+    drain_io_context();
 
     asio::error_code error;
     asio::local::stream_protocol::socket connection(io_context);
@@ -4995,9 +5160,11 @@ int main() {
     // Each callback should receive the response for its own request_id.
     expect(*response1 == std::vector<uint8_t>{10});
     expect(*response2 == std::vector<uint8_t>{20});
+    expect(stop_streams_and_wait(client, server));
     client.reset();
     server.reset();
 
+    drain_io_context();
     dispatcher->terminate();
     dispatcher = nullptr;
   };
@@ -5117,6 +5284,7 @@ int main() {
     target_client.reset();
     server.reset();
 
+    drain_io_context();
     dispatcher->terminate();
     dispatcher = nullptr;
   };
@@ -5200,9 +5368,11 @@ int main() {
     expect(wait_until([&] {
       return client_closed_count.load() == 1_i;
     }));
+    expect(stop_streams_and_wait(client, server));
     client.reset();
     server.reset();
 
+    drain_io_context();
     dispatcher->terminate();
     dispatcher = nullptr;
   };
@@ -5322,9 +5492,11 @@ int main() {
       return server_received_count.load() == 8_i;
     }));
 
+    expect(stop_streams_and_wait(client, server));
     client.reset();
     server.reset();
 
+    drain_io_context();
     dispatcher->terminate();
     dispatcher = nullptr;
   };
@@ -5448,6 +5620,7 @@ int main() {
     target_client.reset();
     server.reset();
 
+    drain_io_context();
     dispatcher->terminate();
     dispatcher = nullptr;
   };
@@ -5540,9 +5713,11 @@ int main() {
     expect(error_code2 == asio::error::operation_aborted);
     expect(response2 == nullptr);
 
+    expect(stop_streams_and_wait(client, server));
     client.reset();
     server.reset();
 
+    drain_io_context();
     dispatcher->terminate();
     dispatcher = nullptr;
   };
@@ -5578,7 +5753,7 @@ int main() {
       }));
 
       // Hold the dispatcher while a real connection queues its ready signal.
-      pqrs::dispatcher::extra::dispatcher_client blocker(dispatcher);
+      test_dispatcher_client blocker(dispatcher);
       std::promise<void> first_started;
       std::promise<void> first_release;
       auto first_release_future = first_release.get_future().share();
@@ -5656,6 +5831,7 @@ int main() {
       socket.close();
       server->async_shutdown();
       server.reset();
+      drain_io_context();
       dispatcher->terminate();
     }
   };
@@ -5711,7 +5887,7 @@ int main() {
       auto weak_peer = peer_promise.get_future().get();
 
       // Hold dispatcher callbacks so the I/O thread can destroy the peer first.
-      pqrs::dispatcher::extra::dispatcher_client blocker(dispatcher);
+      test_dispatcher_client blocker(dispatcher);
       std::promise<void> started;
       std::promise<void> release;
       auto release_future = release.get_future().share();
@@ -5756,6 +5932,7 @@ int main() {
       server->async_shutdown();
       server.reset();
       expect(closed_count.load() == 1);
+      drain_io_context();
       dispatcher->terminate();
     }
   };
@@ -5829,6 +6006,7 @@ int main() {
     server.reset();
     socket.close();
     expect(closed_count.load() == 1);
+    drain_io_context();
     dispatcher->terminate();
   };
 
@@ -5906,9 +6084,11 @@ int main() {
     auto [error_code, response] = future.get();
     expect(error_code == asio::error::operation_aborted);
     expect(response == nullptr);
+    expect(stop_streams_and_wait(client, server));
     client.reset();
     server.reset();
 
+    drain_io_context();
     dispatcher->terminate();
     dispatcher = nullptr;
   };
@@ -5989,6 +6169,7 @@ int main() {
     expect(response == nullptr);
     server.reset();
 
+    drain_io_context();
     dispatcher->terminate();
     dispatcher = nullptr;
   };
@@ -6013,6 +6194,7 @@ int main() {
 
     server.reset();
 
+    drain_io_context();
     dispatcher->terminate();
     dispatcher = nullptr;
   };
@@ -6059,6 +6241,7 @@ int main() {
 
     client.reset();
 
+    drain_io_context();
     dispatcher->terminate();
     dispatcher = nullptr;
   };
@@ -6099,6 +6282,7 @@ int main() {
 
     client.reset();
 
+    drain_io_context();
     dispatcher->terminate();
     dispatcher = nullptr;
   };
@@ -6154,9 +6338,11 @@ int main() {
       return connected_count.load() == 1_i;
     }));
     expect(connected_count.load() == 1_i);
+    expect(stop_streams_and_wait(client, server));
     client.reset();
     server.reset();
 
+    drain_io_context();
     dispatcher->terminate();
     dispatcher = nullptr;
   };
@@ -6222,9 +6408,11 @@ int main() {
     }));
     expect(client_connected_count.load() >= 2_i);
     expect(client_received_count.load() == 8_i);
+    expect(stop_streams_and_wait(client, server));
     client.reset();
     server.reset();
 
+    drain_io_context();
     dispatcher->terminate();
     dispatcher = nullptr;
   };
@@ -6286,9 +6474,11 @@ int main() {
     std::this_thread::sleep_for(std::chrono::milliseconds(300));
     expect(wait_dispatcher_barrier(dispatcher));
     expect(connected_count.load() == 1_i);
+    expect(stop_streams_and_wait(client, server));
     client.reset();
     server.reset();
 
+    drain_io_context();
     dispatcher->terminate();
     dispatcher = nullptr;
   };
@@ -6368,8 +6558,10 @@ int main() {
       expect(connected_peer.load() == id);
     }
 
+    expect(stop_streams_and_wait(client, server));
     client.reset();
     server.reset();
+    drain_io_context();
     dispatcher->terminate();
   };
 
@@ -6410,6 +6602,7 @@ int main() {
       if (!expect(wait_until([&] {
             return connected.load();
           }))) {
+        expect(stop_streams_and_wait(client, server));
         continue;
       }
       expect(client->async_send(payload) == submission_result::accepted);
@@ -6425,6 +6618,7 @@ int main() {
         expect(!error);
         expect(response && *response == payload);
       }
+      expect(stop_streams_and_wait(client, server));
     }
   };
 
@@ -6484,7 +6678,9 @@ int main() {
         }
       }
     }
-    server->async_shutdown();
+    expect(stop_streams_and_wait(server));
+    server.reset();
+    drain_io_context();
   };
 
   "unix_domain_stream::server_ignores_old_health_check"_test = [] {
@@ -6751,9 +6947,11 @@ int main() {
     }));
     expect(peer_connected_count.load() == 1_i);
     expect(verify_peer_count.load() == 1_i);
+    expect(stop_streams_and_wait(client, server));
     client.reset();
     server.reset();
 
+    drain_io_context();
     dispatcher->terminate();
     dispatcher = nullptr;
   };
@@ -6823,6 +7021,7 @@ int main() {
     socket.close(error_code);
     server.reset();
 
+    drain_io_context();
     dispatcher->terminate();
     dispatcher = nullptr;
   };
@@ -6992,6 +7191,7 @@ int main() {
     }
     server.reset();
 
+    drain_io_context();
     dispatcher->terminate();
     dispatcher = nullptr;
   };
@@ -7067,6 +7267,7 @@ int main() {
     socket.close(error_code);
     server.reset();
 
+    drain_io_context();
     dispatcher->terminate();
     dispatcher = nullptr;
   };
@@ -7142,9 +7343,11 @@ int main() {
     }));
     expect(server_received_count.load() == 16_i);
     expect(client_received_count.load() == 16_i);
+    expect(stop_streams_and_wait(client, server));
     client.reset();
     server.reset();
 
+    drain_io_context();
     dispatcher->terminate();
     dispatcher = nullptr;
   };

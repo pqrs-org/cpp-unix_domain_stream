@@ -6,6 +6,7 @@
 #include <pthread.h>
 #include <string_view>
 #include <system_error>
+#include <utility>
 
 namespace {
 class example_app final {
@@ -13,19 +14,29 @@ public:
   example_app(pqrs::not_null_shared_ptr_t<pqrs::dispatcher::dispatcher> dispatcher,
               const std::filesystem::path& server_socket_file_path,
               const pqrs::unix_domain_stream::server_options& server_options,
-              const pqrs::unix_domain_stream::client_options& client_options)
-      : server_(std::make_unique<pqrs::unix_domain_stream::server>(
-            dispatcher.get(),
-            server_socket_file_path,
-            server_options,
-            [](const auto& credentials) {
-              std::cout << "server verify_peer" << std::endl;
-              example_app::output_peer_credentials(credentials);
-              return true;
-            })),
-        client_(std::make_unique<pqrs::unix_domain_stream::client>(dispatcher.get(),
-                                                                   server_socket_file_path,
-                                                                   client_options)) {
+              const pqrs::unix_domain_stream::client_options& client_options) {
+    auto server_result = pqrs::unix_domain_stream::server::make(
+        dispatcher.get(),
+        server_socket_file_path,
+        server_options,
+        [](const auto& credentials) {
+          std::cout << "server verify_peer" << std::endl;
+          example_app::output_peer_credentials(credentials);
+          return true;
+        });
+    if (!server_result) {
+      return;
+    }
+    server_ = std::move(*server_result);
+
+    auto client_result = pqrs::unix_domain_stream::client::make(dispatcher.get(),
+                                                                 server_socket_file_path,
+                                                                 client_options);
+    if (!client_result) {
+      return;
+    }
+    client_ = std::move(*client_result);
+
     server_subscription_ = server_->connect({
         .bound = [this] {
           std::cout << "server bound" << std::endl;
@@ -137,6 +148,10 @@ public:
     client_ = nullptr;
   }
 
+  [[nodiscard]] bool valid() const {
+    return server_ && client_;
+  }
+
   void async_start() {
     server_->async_start();
   }
@@ -239,6 +254,12 @@ int main() {
                                            server_socket_file_path,
                                            server_options,
                                            client_options);
+  if (!app->valid()) {
+    std::cerr << "Invalid stream options or peer verifier" << std::endl;
+    app.reset();
+    dispatcher->terminate();
+    return 1;
+  }
   app->async_start();
 
   int received_signal;

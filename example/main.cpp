@@ -30,8 +30,8 @@ public:
     server_ = std::move(*server_result);
 
     auto client_result = pqrs::unix_domain_stream::client::make(dispatcher.get(),
-                                                                 server_socket_file_path,
-                                                                 client_options);
+                                                                server_socket_file_path,
+                                                                client_options);
     if (!client_result) {
       return;
     }

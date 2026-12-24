@@ -20,9 +20,17 @@ class handler_signal final {
   struct publisher final {
     signal_slot::signal<void(const notification&)> signal;
     std::atomic_bool closed{false};
+    // emit() retains the publisher until signal delivery returns. Keeping this
+    // subscription here allows a constructor handler to destroy its owner
+    // without disconnecting its own active callback.
+    signal_slot::scoped_connection initial_subscription;
   };
 
 public:
+  explicit handler_signal(Handlers callbacks = {}) {
+    publisher_->initial_subscription = subscribe(std::weak_ptr<publisher>(publisher_), std::move(callbacks));
+  }
+
   [[nodiscard]] signal_slot::scoped_connection connect(const Handlers& callbacks) const {
     // A callable's copy constructor can destroy the public client or server.
     auto weak = std::weak_ptr<publisher>(get_publisher());

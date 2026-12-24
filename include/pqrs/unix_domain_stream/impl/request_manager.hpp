@@ -75,14 +75,14 @@ public:
 
   void complete(request_id id,
                 const asio::error_code& error_code,
-                std::shared_ptr<std::vector<uint8_t>> data) {
+                std::shared_ptr<const std::vector<uint8_t>> data) {
     complete_for_peer(std::nullopt, id, error_code, std::move(data));
   }
 
   void complete(peer_id peer_id_value,
                 request_id id,
                 const asio::error_code& error_code,
-                std::shared_ptr<std::vector<uint8_t>> data) {
+                std::shared_ptr<const std::vector<uint8_t>> data) {
     complete_for_peer(peer_id_value, id, error_code, std::move(data));
   }
 
@@ -110,7 +110,7 @@ public:
     // The borrowed response bytes are only usable after a successful reservation.
     if (auto reservation = reserve()) {
       complete_for_peer(peer_id_value, id, {},
-                        std::make_shared<std::vector<uint8_t>>(data.begin(), data.end()),
+                        std::make_shared<const std::vector<uint8_t>>(data.begin(), data.end()),
                         std::move(reservation));
     }
   }
@@ -153,7 +153,7 @@ private:
   void complete_for_peer(std::optional<peer_id> peer_id_value,
                          request_id id,
                          const asio::error_code& error_code,
-                         std::shared_ptr<std::vector<uint8_t>> data,
+                         std::shared_ptr<const std::vector<uint8_t>> data,
                          std::shared_ptr<const void> reservation = {}) {
     if (auto node = take_request(peer_id_value, id); !node.empty()) {
       complete_request(std::move(node.mapped()), error_code, std::move(data), std::move(reservation));
@@ -186,7 +186,7 @@ private:
 
   void complete_request(pending_request request,
                         const asio::error_code& error_code,
-                        std::shared_ptr<std::vector<uint8_t>> data,
+                        std::shared_ptr<const std::vector<uint8_t>> data,
                         std::shared_ptr<const void> reservation = {},
                         request_completion_context context = {}) {
     request.timer->cancel();
@@ -195,13 +195,17 @@ private:
 
   void deliver(async_request_callback_with_context callback,
                const asio::error_code& error_code,
-               std::shared_ptr<std::vector<uint8_t>> data,
+               std::shared_ptr<const std::vector<uint8_t>> data,
                request_completion_context context = {},
                std::shared_ptr<const void> reservation = {}) {
     dispatcher_client_.enqueue_to_dispatcher(
         [callback = std::move(callback), error_code, data = std::move(data), context, reservation = std::move(reservation)] {
           static_cast<void>(reservation);
-          callback(error_code, data, context);
+          if (error_code) {
+            callback(std::unexpected(error_code), context);
+          } else {
+            callback(not_null_shared_ptr_t<const std::vector<uint8_t>>(std::move(data)), context);
+          }
         });
   }
 

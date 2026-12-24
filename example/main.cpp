@@ -143,13 +143,13 @@ private:
               {
                 report_submission("client async_request 1",
                                   client_->async_request(make_buffer("request 1"),
-                                                         [](const auto& error_code, auto response) {
-                                                           output_async_request_result("client async_request 1", error_code, response);
+                                                         [](auto result) {
+                                                           output_async_request_result("client async_request 1", std::move(result));
                                                          }));
                 report_submission("client async_request 2",
                                   client_->async_request(make_buffer("request 2"),
-                                                         [](const auto& error_code, auto response) {
-                                                           output_async_request_result("client async_request 2", error_code, response);
+                                                         [](auto result) {
+                                                           output_async_request_result("client async_request 2", std::move(result));
                                                          }));
               }
             },
@@ -194,6 +194,9 @@ private:
       case submission_result::retryable:
         std::cerr << operation << " can be retried after reconnecting" << std::endl;
         break;
+      case submission_result::session_mismatch:
+        std::cerr << operation << " belongs to an older session" << std::endl;
+        break;
       case submission_result::permanent_failure:
         std::cerr << operation << " was permanently rejected" << std::endl;
         break;
@@ -228,13 +231,13 @@ private:
   }
 
   static void output_async_request_result(const std::string& label,
-                                          const asio::error_code& error_code,
-                                          std::shared_ptr<std::vector<uint8_t>> response) {
-    if (error_code) {
-      std::cout << label << " failed: " << error_code.message() << std::endl;
+                                          pqrs::unix_domain_stream::request_result result) {
+    if (!result) {
+      std::cout << label << " failed: " << result.error().message() << std::endl;
       return;
     }
 
+    const auto& response = *result;
     std::cout << label << " response size:" << response->size() << std::endl;
     output_received_data(*response);
   }

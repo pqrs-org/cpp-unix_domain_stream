@@ -213,7 +213,13 @@ std::unique_ptr<T> make_transport(
       return true;
     },
     typename T::handlers callbacks = {}) {
-  auto result = T::make(std::move(dispatcher), path, options, std::move(callbacks), std::move(verify_peer));
+  auto result = T::make({
+      .dispatcher = std::move(dispatcher),
+      .socket_file_path = path,
+      .options = options,
+      .handlers = std::move(callbacks),
+      .verify_peer = std::move(verify_peer),
+  });
   if (!result) {
     std::abort();
   }
@@ -389,11 +395,16 @@ int main() {
     prepare_socket_file_path(server_socket_file_path);
     std::promise<bool> bound;
     auto ready = bound.get_future();
-    auto result = server::make(dispatcher, server_socket_file_path, {}, {
-                                                                            .bound = [&] {
-                                                                              bound.set_value(dispatcher->dispatcher_thread());
-                                                                            },
-                                                                        });
+    auto result = server::make({
+        .dispatcher = dispatcher,
+        .socket_file_path = server_socket_file_path,
+        .options = {},
+        .handlers = {
+            .bound = [&] {
+              bound.set_value(dispatcher->dispatcher_thread());
+            },
+        },
+    });
     expect(static_cast<bool>(result)) << fatal;
     expect(ready.wait_for(std::chrono::seconds(3)) == std::future_status::ready) << fatal;
     expect(ready.get());
@@ -416,18 +427,19 @@ int main() {
         std::promise<void> destroyed;
         auto done = destroyed.get_future();
         run_on_dispatcher(dispatcher, [&] {
-          auto result = server::make(
-              dispatcher,
-              invalid_path ? std::filesystem::path(std::string(256, 'x')) : server_socket_file_path,
-              {},
-              {
+          auto result = server::make({
+              .dispatcher = dispatcher,
+              .socket_file_path = invalid_path ? std::filesystem::path(std::string(256, 'x')) : server_socket_file_path,
+              .options = {},
+              .handlers = {
                   .bound = [&] {
                     ++callbacks;
                   },
                   .bind_failed = [&](const auto&) {
                     ++callbacks;
                   },
-              });
+              },
+          });
           expect(static_cast<bool>(result)) << fatal;
           owner = std::move(*result);
           // The factory queued startup ahead of this task. Its I/O work queues
@@ -455,20 +467,30 @@ int main() {
     prepare_socket_file_path(server_socket_file_path);
     std::atomic_size_t received{0}, ended{0}, completed{0};
     std::atomic_bool connected{false};
-    auto listener_result = server::make(dispatcher, server_socket_file_path, {}, {
-                                                                                     .session_ended = [&](const auto&, const auto&) {
-                                                                                       ++ended;
-                                                                                     },
-                                                                                     .request_received = [&](auto, auto, const auto&) {
-                                                                                       ++received;
-                                                                                     },
-                                                                                 });
+    auto listener_result = server::make({
+        .dispatcher = dispatcher,
+        .socket_file_path = server_socket_file_path,
+        .options = {},
+        .handlers = {
+            .session_ended = [&](const auto&, const auto&) {
+              ++ended;
+            },
+            .request_received = [&](auto, auto, const auto&) {
+              ++received;
+            },
+        },
+    });
     expect(static_cast<bool>(listener_result)) << fatal;
-    auto connection_result = client::make(dispatcher, server_socket_file_path, {}, {
-                                                                                       .session_started = [&](const auto&, const auto&) {
-                                                                                         connected = true;
-                                                                                       },
-                                                                                   });
+    auto connection_result = client::make({
+        .dispatcher = dispatcher,
+        .socket_file_path = server_socket_file_path,
+        .options = {},
+        .handlers = {
+            .session_started = [&](const auto&, const auto&) {
+              connected = true;
+            },
+        },
+    });
     expect(static_cast<bool>(connection_result)) << fatal;
     expect(wait_until([&] {
       return connected.load();
@@ -682,10 +704,28 @@ int main() {
     using namespace pqrs::unix_domain_stream;
     auto source = std::make_shared<pqrs::dispatcher::pseudo_time_source>();
     auto dispatcher = std::make_shared<pqrs::dispatcher::dispatcher>(source);
-    expect(static_cast<bool>(client::make(dispatcher, server_socket_file_path)));
-    expect(static_cast<bool>(server::make(dispatcher, server_socket_file_path)));
-    auto invalid_client = client::make(dispatcher, server_socket_file_path, {}, {}, {});
-    auto invalid_server = server::make(dispatcher, server_socket_file_path, {}, {}, {});
+    expect(static_cast<bool>(client::make({
+        .dispatcher = dispatcher,
+        .socket_file_path = server_socket_file_path,
+    })));
+    expect(static_cast<bool>(server::make({
+        .dispatcher = dispatcher,
+        .socket_file_path = server_socket_file_path,
+    })));
+    auto invalid_client = client::make({
+        .dispatcher = dispatcher,
+        .socket_file_path = server_socket_file_path,
+        .options = {},
+        .handlers = {},
+        .verify_peer = {},
+    });
+    auto invalid_server = server::make({
+        .dispatcher = dispatcher,
+        .socket_file_path = server_socket_file_path,
+        .options = {},
+        .handlers = {},
+        .verify_peer = {},
+    });
     expect(!invalid_client);
     expect(!invalid_server);
     expect(invalid_client.error() == make_error::empty_peer_verifier);
@@ -976,8 +1016,16 @@ int main() {
       parameters.*limit = 0;
       expect(!client_options(parameters).validate());
       expect(!server_options(parameters).validate());
-      auto invalid_client = client::make(dispatcher, server_socket_file_path, client_options(parameters));
-      auto invalid_server = server::make(dispatcher, server_socket_file_path, server_options(parameters));
+      auto invalid_client = client::make({
+          .dispatcher = dispatcher,
+          .socket_file_path = server_socket_file_path,
+          .options = client_options(parameters),
+      });
+      auto invalid_server = server::make({
+          .dispatcher = dispatcher,
+          .socket_file_path = server_socket_file_path,
+          .options = server_options(parameters),
+      });
       expect(!invalid_client);
       expect(!invalid_server);
       expect(invalid_client.error() == make_error::invalid_options);
@@ -997,8 +1045,16 @@ int main() {
         parameters.*timeout = invalid;
         expect(!client_options(parameters).validate());
         expect(!server_options(parameters).validate());
-        expect(!client::make(dispatcher, server_socket_file_path, client_options(parameters)));
-        expect(!server::make(dispatcher, server_socket_file_path, server_options(parameters)));
+        expect(!client::make({
+            .dispatcher = dispatcher,
+            .socket_file_path = server_socket_file_path,
+            .options = client_options(parameters),
+        }));
+        expect(!server::make({
+            .dispatcher = dispatcher,
+            .socket_file_path = server_socket_file_path,
+            .options = server_options(parameters),
+        }));
       }
       parameters.*timeout = 1ms;
       expect(client_options(parameters).validate());
@@ -1008,7 +1064,11 @@ int main() {
     for (auto invalid : {0ms, -1ms}) {
       server_options options({}, {.socket_path_health_check_timeout = invalid});
       expect(!options.validate());
-      expect(!server::make(dispatcher, server_socket_file_path, options));
+      expect(!server::make({
+          .dispatcher = dispatcher,
+          .socket_file_path = server_socket_file_path,
+          .options = options,
+      }));
     }
     expect(server_options({}, {.socket_path_health_check_timeout = 1ms}).validate());
     dispatcher->terminate();
@@ -7906,6 +7966,50 @@ int main() {
     second.reset();
     listener.reset();
     dispatcher->terminate();
+  };
+
+  "unix_domain_stream::factory_rejects_unavailable_dispatchers"_test = [] {
+    using namespace pqrs::unix_domain_stream;
+    static_assert(std::is_aggregate_v<client::make_parameters>);
+    static_assert(std::is_aggregate_v<server::make_parameters>);
+    using dispatcher_type = pqrs::dispatcher::dispatcher;
+    auto clock = std::make_shared<pqrs::dispatcher::hardware_time_source>();
+    std::weak_ptr<dispatcher_type> expired;
+    {
+      auto retired = std::make_shared<dispatcher_type>(clock);
+      expired = retired;
+    }
+    auto stopped = std::make_shared<dispatcher_type>(clock);
+    stopped->terminate();
+    const auto path = server_socket_file_path.parent_path() / "unavailable-dispatcher.sock";
+    prepare_socket_file_path(path);
+    std::atomic_size_t callbacks{0};
+    for (const auto& target : std::array{std::weak_ptr<dispatcher_type>{}, expired, std::weak_ptr<dispatcher_type>{stopped}}) {
+      auto connection = client::make({
+          .dispatcher = target,
+          .socket_file_path = path,
+          .handlers = {.connect_failed = [&](const auto&) {
+            ++callbacks;
+          }},
+      });
+      auto listener = server::make({
+          .dispatcher = target,
+          .socket_file_path = path,
+          .handlers = {.bound = [&] {
+            ++callbacks;
+          }},
+      });
+      expect(!connection);
+      expect(!listener);
+      if (!connection) {
+        expect(connection.error() == make_error::dispatcher_unavailable);
+      }
+      if (!listener) {
+        expect(listener.error() == make_error::dispatcher_unavailable);
+      }
+    }
+    expect(callbacks.load() == 0_u);
+    expect(!std::filesystem::exists(path));
   };
 
   return 0;

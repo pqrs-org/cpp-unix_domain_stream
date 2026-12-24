@@ -40,6 +40,7 @@ private:
 enum class make_error {
   invalid_options,
   empty_peer_verifier,
+  dispatcher_unavailable,
 };
 
 // An accepted operation entered the local submission queue. Requests report

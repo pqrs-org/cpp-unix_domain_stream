@@ -61,11 +61,11 @@ private:
                   const std::filesystem::path& server_socket_file_path,
                   const pqrs::unix_domain_stream::server_options& server_options,
                   const pqrs::unix_domain_stream::client_options& client_options) {
-    auto server_result = pqrs::unix_domain_stream::server::make(
-        dispatcher.get(),
-        server_socket_file_path,
-        server_options,
-        {
+    auto server_result = pqrs::unix_domain_stream::server::make({
+        .dispatcher = dispatcher.get(),
+        .socket_file_path = server_socket_file_path,
+        .options = server_options,
+        .handlers = {
             .bound = [] {
               std::cout << "server bound" << std::endl;
             },
@@ -99,21 +99,22 @@ private:
               report_submission("server async_respond", server_->async_respond(peer_id, request_id, response));
             },
         },
-        [](const auto& credentials) {
+        .verify_peer = [](const auto& credentials) {
           std::cout << "server verify_peer" << std::endl;
           example_app::output_peer_credentials(credentials);
           return true;
-        });
+        },
+    });
     if (!server_result) {
       return;
     }
     server_ = std::move(*server_result);
 
-    auto client_result = pqrs::unix_domain_stream::client::make(
-        dispatcher.get(),
-        server_socket_file_path,
-        client_options,
-        {
+    auto client_result = pqrs::unix_domain_stream::client::make({
+        .dispatcher = dispatcher.get(),
+        .socket_file_path = server_socket_file_path,
+        .options = client_options,
+        .handlers = {
             .session_started = [this](const auto& context, const auto& credentials) {
               std::cout << "client session started session_id:" << context.session << std::endl;
               output_peer_credentials(credentials);
@@ -178,7 +179,8 @@ private:
               response.insert(std::end(response), std::begin(*buffer), std::end(*buffer));
               report_submission("client async_respond", client_->async_respond(request, response));
             },
-        });
+        },
+    });
     if (!client_result) {
       return;
     }
@@ -294,7 +296,7 @@ int main() {
   dispatcher = nullptr;
 
   if (!valid) {
-    std::cerr << "Invalid stream options or peer verifier" << std::endl;
+    std::cerr << "Could not create stream client/server" << std::endl;
     return 1;
   }
 

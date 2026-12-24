@@ -849,27 +849,40 @@ private:
 public:
   using handlers = impl::server_state::handlers;
 
+  struct make_parameters final {
+    // Keep this dispatcher alive until transport destruction finishes.
+    std::weak_ptr<pqrs::dispatcher::dispatcher> dispatcher;
+    std::filesystem::path socket_file_path;
+    server_options options{};
+    server::handlers handlers{};
+    std::function<bool(const peer_credentials&)> verify_peer{default_verify_peer};
+  };
+
   // Handlers run on the supplied dispatcher; empty handlers are allowed.
   // Handlers are retained and installed before automatic startup. They may run
   // before make() returns. Create and assign on the dispatcher when handlers
   // reference the owning variable.
   // Startup is asynchronous; observe bound or session_started for readiness.
   // Verifier exceptions reject the peer.
-  // Report invalid options or an empty verifier without throwing.
+  // Report an unavailable dispatcher, invalid options, or an empty verifier without throwing.
   // Standard C++ allocation failures may still throw.
-  [[nodiscard]] static std::expected<std::unique_ptr<server>, make_error> make(
-      std::weak_ptr<dispatcher::dispatcher> weak_dispatcher,
-      const std::filesystem::path& socket_file_path,
-      const server_options& options = {},
-      handlers callbacks = {},
-      std::function<bool(const peer_credentials&)> verify_peer = default_verify_peer) {
-    if (!options.validate()) {
+  [[nodiscard]] static std::expected<std::unique_ptr<server>, make_error> make(make_parameters parameters) {
+    if (!parameters.options.validate()) {
       return std::unexpected(make_error::invalid_options);
     }
-    if (!verify_peer) {
+    if (!parameters.verify_peer) {
       return std::unexpected(make_error::empty_peer_verifier);
     }
-    auto result = std::unique_ptr<server>(new server(std::move(weak_dispatcher), socket_file_path, options, std::move(callbacks), std::move(verify_peer)));
+    // Hold a strong reference through registration and startup. An expired
+    // dispatcher or a rejected registration cannot deliver any notification.
+    auto dispatcher = parameters.dispatcher.lock();
+    if (!dispatcher) {
+      return std::unexpected(make_error::dispatcher_unavailable);
+    }
+    auto result = std::unique_ptr<server>(new server(dispatcher, parameters.socket_file_path, parameters.options, std::move(parameters.handlers), std::move(parameters.verify_peer)));
+    if (!result->state_.attached()) {
+      return std::unexpected(make_error::dispatcher_unavailable);
+    }
     result->state_.start();
     return result;
   }

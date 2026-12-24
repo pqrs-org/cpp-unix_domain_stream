@@ -1806,7 +1806,7 @@ int main() {
       std::filesystem::create_directories(new_path.parent_path());
       std::filesystem::create_directory_symlink(std::filesystem::absolute(old_path.parent_path()), link);
 
-      // This also acts as an I/O barrier after asynchronous server destruction.
+      // Read the socket-path registry on its owning I/O thread.
       auto owner_count = [] {
         std::promise<size_t> result;
         asio::post(pqrs::unix_domain_stream::impl::runtime_test_access::get_io_context(), [&] {
@@ -3967,8 +3967,8 @@ int main() {
     const std::vector<uint8_t> oversized(9, 1);
     const auto bad_frames = {
         protocol::make_user_data_frame(oversized),
-        protocol::make_frame(protocol::message_type::request, nullptr, 0),
-        protocol::make_frame(protocol::message_type::response, nullptr, 0),
+        protocol::make_frame(protocol::message_type::request),
+        protocol::make_frame(protocol::message_type::response),
     };
 
     for (const auto& frame : bad_frames) {

@@ -253,7 +253,7 @@ private:
       notifications_;
   signal_slot::scoped_connection subscription_;
 
-  // This method is executed in `io_ctx_thread_`.
+  // Called on the socket executor.
   void start_heartbeat_timer() {
     asio_helper::expires_after(heartbeat_timer_, normalize_scheduling_interval(options_.common_parameters.heartbeat_interval));
 
@@ -268,21 +268,21 @@ private:
     }));
   }
 
-  // This method is executed in `io_ctx_thread_`.
+  // Called on the socket executor.
   void refresh_heartbeat_deadline() {
     heartbeat_deadline_.start(options_.common_parameters.heartbeat_timeout, [self = shared_from_this()] {
       self->handle_error(asio::error::timed_out);
     });
   }
 
-  // This method is executed in `io_ctx_thread_`.
+  // Called on the socket executor.
   void start_ready_deadline() {
     ready_deadline_.start(std::chrono::milliseconds(100), [self = shared_from_this()] {
       self->ensure_ready();
     });
   }
 
-  // This method is executed in `io_ctx_thread_`.
+  // Called on the socket executor.
   void ensure_ready() {
     if (ready_) {
       return;
@@ -296,7 +296,7 @@ private:
     });
   }
 
-  // This method is executed in `io_ctx_thread_`.
+  // Called on the socket executor.
   void read_header() {
     if (!socket_.is_open()) {
       return;
@@ -342,7 +342,7 @@ private:
                      }));
   }
 
-  // This method is executed in `io_ctx_thread_`.
+  // Called on the socket executor.
   void read_body() {
     start_read_deadline();
     reading_body_ = true;
@@ -462,14 +462,14 @@ private:
     };
   }
 
-  // This method is executed in `io_ctx_thread_`.
+  // Called on the socket executor.
   void start_read_deadline() {
     read_deadline_.start(options_.common_parameters.read_timeout, [self = shared_from_this()] {
       self->handle_error(asio::error::timed_out);
     });
   }
 
-  // This method is executed in `io_ctx_thread_`.
+  // Called on the socket executor.
   template <typename MakeFrame>
   void push_frame(MakeFrame make_frame,
                   size_t payload_size = 0,
@@ -490,7 +490,7 @@ private:
     write();
   }
 
-  // This method is executed in `io_ctx_thread_`.
+  // Called on the socket executor.
   void write() {
     if (!socket_.is_open() || writing_frame_) {
       return;
@@ -530,7 +530,7 @@ private:
                       }));
   }
 
-  // This method is executed in `io_ctx_thread_`.
+  // Called on the socket executor.
   void close(const asio::error_code& request_error = asio::error::connection_reset) {
     const auto socket_was_open = socket_.is_open();
     if (!close_reason_) {
@@ -549,7 +549,7 @@ private:
     }
   }
 
-  // This method is executed in `io_ctx_thread_`.
+  // Called on the socket executor.
   void close_socket() {
     closed_on_executor_ = true;
 

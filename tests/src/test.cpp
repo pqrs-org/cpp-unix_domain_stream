@@ -405,8 +405,12 @@ static_assert(requires(const pqrs::unix_domain_stream::client& value) {
 });
 static_assert(requires(const pqrs::unix_domain_stream::server& value) {
   value.async_send(1, std::vector<uint8_t>{});
-  value.async_close_peer(1);
+  value.async_close_peer(1, 2);
 });
+
+template <typename T>
+concept has_unguarded_close_peer = requires(T& value) { value.async_close_peer(1); };
+static_assert(!has_unguarded_close_peer<pqrs::unix_domain_stream::server>);
 
 extern char** environ;
 
@@ -2629,6 +2633,7 @@ int main(int, char** argv) {
             server_socket_file_path, make_options().client, pqrs::unix_domain_stream::default_client_verify_peer);
         std::atomic_bool bound{false}, client_ready{false}, ended{false};
         std::atomic<pqrs::unix_domain_stream::peer_id> server_peer{0};
+        std::atomic<pqrs::unix_domain_stream::session_id> server_session{0};
         bool data_received = false;
         bool received_before_end = false;
         auto record_end = [&] {
@@ -2642,6 +2647,7 @@ int main(int, char** argv) {
             },
             .session_started = [&](const auto& context, const auto&) {
               auto id = context.peer.value();
+              server_session = context.session;
               server_peer = id;
             },
             .session_ended = [&](const auto&, const auto&) {
@@ -2697,7 +2703,7 @@ int main(int, char** argv) {
             if (server_receives) {
               client.reset();
             } else {
-              server->async_close_peer(server_peer);
+              server->async_close_peer(server_peer, server_session);
             }
             const auto closed_on_socket = wait_until([&] {
               return receiving_peer->closed_on_executor();
@@ -2736,6 +2742,7 @@ int main(int, char** argv) {
       {
         std::atomic_bool bound{false}, received{false};
         std::atomic<peer_id> server_peer{0};
+        std::atomic<pqrs::unix_domain_stream::session_id> server_session{0};
         std::atomic<session_id> started_session{0}, ended_session{0};
         std::promise<void> paused, release;
         auto released = release.get_future();
@@ -2756,10 +2763,11 @@ int main(int, char** argv) {
                   },
                   .session_started = [&](const auto& context, const auto&) {
                     auto id = context.peer.value();
+                    server_session = context.session;
                     server_peer = id;
                   },
                   .request_received = [&](auto, const auto&) {
-                    server->async_close_peer(server_peer);
+                    server->async_close_peer(server_peer, server_session);
                     received = true;
                   },
               });
@@ -4838,7 +4846,7 @@ int main(int, char** argv) {
     dispatcher->terminate();
   };
 
-  "unix_domain_stream::server_reply_stays_on_request_connection"_test = [] {
+  "unix_domain_stream::server_replies_and_closes_stay_on_original_session"_test = [] {
     test_expectations expect;
     using namespace pqrs::unix_domain_stream;
     using namespace std::chrono_literals;
@@ -4847,6 +4855,9 @@ int main(int, char** argv) {
       auto clock = std::make_shared<pqrs::dispatcher::hardware_time_source>();
       auto dispatcher = std::make_shared<pqrs::dispatcher::dispatcher>(clock);
       std::atomic<peer_id> connected_peer{0};
+      std::atomic<session_id> connected_session{0}, closing_session{0};
+      std::promise<session_context> closed;
+      auto close_result = closed.get_future();
       auto other_path = server_socket_file_path.parent_path() / "other-server.sock";
       prepare_socket_file_path(server_socket_file_path);
       prepare_socket_file_path(other_path);
@@ -4863,7 +4874,13 @@ int main(int, char** argv) {
                                                                        bound->set_value();
                                                                      },
                                                                      .session_started = [&](const auto& context, const auto&) {
+                                                                       connected_session = context.session;
                                                                        connected_peer = context.peer.value();
+                                                                     },
+                                                                     .session_ended = [&](const auto& context, const auto&) {
+                                                                       if (context.session == closing_session) {
+                                                                         closed.set_value(context);
+                                                                       }
                                                                      },
                                                                      .request_received = [received](auto request, const auto&) {
                                                                        received->set_value(request);
@@ -4900,6 +4917,7 @@ int main(int, char** argv) {
       // Leave room for the initial internal probe when reproducing this peer ID
       // on a new server. Further probes are an hour away.
       auto first_client = connect_until(server_socket_file_path, 4);
+      const auto stale_session = connected_session.load();
       auto first_result = std::make_shared<std::promise<request_result>>();
       auto first_completion = first_result->get_future();
       expect(first_client->async_request({1}, 30s, [first_result](auto result) {
@@ -4915,6 +4933,8 @@ int main(int, char** argv) {
       const auto& path = recreate ? server_socket_file_path : other_path;
       auto [second_server, second_request] = start_server(path);
       auto second_client = connect_until(path, stale_request.peer());
+      const auto current_session = connected_session.load();
+      expect(current_session != stale_session);
       auto second_result = std::make_shared<std::promise<request_result>>();
       auto second_completion = second_result->get_future();
       expect(second_client->async_request({2}, 30s, [second_result](auto result) {
@@ -4927,6 +4947,9 @@ int main(int, char** argv) {
 
       // Numeric peer and request IDs match. The reply target must still reject
       // another server's live peer, or a peer destroyed with the old server.
+      // Queue a stale close before the valid response, so successful completion
+      // proves the replacement connection stayed usable without a timing sleep.
+      second_server->async_close_peer(stale_request.peer(), stale_session);
       expect(second_server->async_respond(stale_request, {99}) == submission_result::permanent_failure);
       expect(second_completion.wait_for(0ms) == std::future_status::timeout);
       const auto copied_request = current_request;
@@ -4946,6 +4969,12 @@ int main(int, char** argv) {
       } else {
         expect(first_completion.wait_for(0ms) == std::future_status::timeout);
       }
+      closing_session = current_session;
+      second_server->async_close_peer(current_request.peer(), current_session);
+      expect(close_result.wait_for(3s) == std::future_status::ready) << fatal;
+      const auto ended = close_result.get();
+      expect(ended.peer == current_request.peer());
+      expect(ended.session == current_session);
       second_client.reset();
       second_server.reset();
       first_client.reset();
@@ -5616,6 +5645,7 @@ int main(int, char** argv) {
     std::atomic_bool server_bound = false;
     std::atomic_bool target_client_connected = false;
     std::atomic_bool other_client_connected = false;
+    std::atomic<pqrs::unix_domain_stream::session_id> target_session{0};
     std::atomic<pqrs::unix_domain_stream::peer_id> target_peer_id = 0;
     std::atomic<pqrs::unix_domain_stream::peer_id> other_peer_id = 0;
 
@@ -5636,6 +5666,7 @@ int main(int, char** argv) {
               .session_started = [&](const auto& context, auto&&) {
                 auto peer_id = context.peer.value();
                 if (target_peer_id == 0) {
+                  target_session = context.session;
                   target_peer_id = peer_id;
                 } else {
                   other_peer_id = peer_id;
@@ -5721,7 +5752,7 @@ int main(int, char** argv) {
     if (status == std::future_status::ready) {
       static_cast<void>(future.get());
     } else {
-      server->async_close_peer(target_peer_id);
+      server->async_close_peer(target_peer_id, target_session);
       expect(future.wait_for(std::chrono::milliseconds(3000)) == std::future_status::ready);
 
       auto [error_code, response] = future.get();
@@ -6349,17 +6380,17 @@ int main(int, char** argv) {
       server->start();
       expect(bound.get_future().wait_for(std::chrono::seconds(3)) == std::future_status::ready);
 
-      std::promise<pqrs::unix_domain_stream::peer_id> connected;
+      std::promise<pqrs::unix_domain_stream::session_context> connected;
       auto server_peer_connected_subscription = server->connect({
           .session_started = [&](const auto& context, const auto&) {
-            auto id = context.peer.value();
-            connected.set_value(id);
+            connected.set_value(context);
           },
       });
       asio::io_context io_ctx;
       asio::local::stream_protocol::socket socket(io_ctx);
       socket.connect(asio::local::stream_protocol::endpoint(server_socket_file_path));
-      auto id = connected.get_future().get();
+      const auto context = connected.get_future().get();
+      const auto id = context.peer.value();
       std::atomic_size_t closed_count = 0;
       auto server_peer_closed_subscription = server->connect({
           .session_ended = [&](const auto& context, const auto&) {
@@ -6399,7 +6430,7 @@ int main(int, char** argv) {
                                          request_result.set_value(error_code);
                                        }) == submission_result::accepted);
         } else {
-          server->async_close_peer(id);
+          server->async_close_peer(id, context.session);
         }
         expect(wait_until([&] {
           return weak_peer.expired();
@@ -6420,7 +6451,7 @@ int main(int, char** argv) {
       });
       expect(!exposed.get_future().get());
       // Closing the same ID again and shutting down must not notify twice.
-      server->async_close_peer(id);
+      server->async_close_peer(id, context.session);
       socket.close();
 
       server.reset();
@@ -6517,6 +6548,7 @@ int main(int, char** argv) {
     std::atomic_bool server_bound = false;
     std::atomic_bool client_connected = false;
     std::atomic_size_t client_request_received_count = 0;
+    std::atomic<pqrs::unix_domain_stream::session_id> connected_session{0};
     std::atomic<pqrs::unix_domain_stream::peer_id> connected_peer_id = 0;
 
     // Start the server and remember the peer id assigned to the client.
@@ -6535,6 +6567,7 @@ int main(int, char** argv) {
               },
               .session_started = [&](const auto& context, auto&&) {
                 auto peer_id = context.peer.value();
+                connected_session = context.session;
                 connected_peer_id = peer_id;
               },
           });
@@ -6586,7 +6619,7 @@ int main(int, char** argv) {
     expect(wait_until([&] {
       return client_request_received_count.load() == 1_i;
     }));
-    server->async_close_peer(connected_peer_id);
+    server->async_close_peer(connected_peer_id, connected_session);
 
     // The callback should report the local close as operation_aborted.
     expect(future.wait_for(std::chrono::milliseconds(3000)) == std::future_status::ready);

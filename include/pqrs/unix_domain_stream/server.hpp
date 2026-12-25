@@ -222,10 +222,13 @@ public:
         expected_session);
   }
 
-  void async_close_peer(peer_id id) {
+  void async_close_peer(peer_id id, session_id expected_session) {
     asio::post(io_ctx_,
-               operations_->track([this, id] {
-                 close_peer(id);
+               operations_->track([this, id, expected_session] {
+                 if (auto it = peers_.find(id);
+                     it != peers_.end() && it->second->get_session_id() == expected_session) {
+                   close_peer(id);
+                 }
                }));
   }
 
@@ -1055,8 +1058,10 @@ public:
                                              std::move(callback), expected_session);
   }
 
-  void async_close_peer(peer_id id) const {
-    state_.async_close_peer(id);
+  // Pass the session from session_started to close only that connection.
+  // Check on the I/O thread immediately before closing; stale sessions are ignored.
+  void async_close_peer(peer_id id, session_id expected_session) const {
+    state_.async_close_peer(id, expected_session);
   }
 };
 

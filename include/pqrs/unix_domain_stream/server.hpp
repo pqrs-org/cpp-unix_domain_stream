@@ -17,6 +17,7 @@
 #include "options.hpp"
 #include "peer_credentials.hpp"
 #include "types.hpp"
+#include <algorithm>
 #include <atomic>
 #include <cstdlib>
 #include <exception>
@@ -450,6 +451,13 @@ private:
     }
 
     if (at_peer_capacity()) {
+      if (socket_path_health_check_timeout_ ||
+          std::ranges::any_of(peers_, [](const auto& entry) {
+            return entry.second->is_health_check_peer();
+          })) {
+        pending_accept_.emplace(std::move(socket), notification_token);
+        return;
+      }
       asio::error_code close_error;
       socket.close(close_error);
       accept(notification_token);
@@ -531,6 +539,7 @@ private:
           asio::post(io_ctx_,
                      operations_->track([this, id] {
                        peers_.erase(id);
+                       resume_pending_accept();
                      }));
 
           // Remote disconnects and peer I/O errors bypass close_peer(), so they
@@ -545,6 +554,16 @@ private:
     accept(notification_token);
   }
 
+  // Only one accept is outstanding. Pause it while a probe is competing for
+  // capacity, then give this socket the freed slot before starting another probe.
+  void resume_pending_accept() {
+    if (pending_accept_ && !at_peer_capacity()) {
+      auto pending = std::move(*pending_accept_);
+      pending_accept_.reset();
+      handle_accepted_socket(std::move(pending.socket), pending.notification_token);
+    }
+  }
+
   // Access only on the shared I/O runtime thread.
   [[nodiscard]] bool at_peer_capacity() const noexcept {
     return peers_.size() >= options_.server_parameters.max_peer_count;
@@ -552,6 +571,7 @@ private:
 
   // This method is executed in the shared I/O runtime thread.
   void close_acceptor() {
+    pending_accept_.reset();
     close_socket_path_health_check_peer();
 
     asio::error_code error_code;
@@ -734,6 +754,7 @@ private:
       },
                               session_reason);
       peers_.erase(it);
+      resume_pending_accept();
     }
   }
 
@@ -775,6 +796,7 @@ private:
     }
 
     peers_.clear();
+    resume_pending_accept();
   }
 
   // This method is executed in the shared I/O runtime thread.
@@ -816,6 +838,12 @@ private:
   request_manager request_manager_{io_ctx_, *this, options_.common_parameters.max_pending_request_count, operations_};
   std::unique_ptr<asio::local::stream_protocol::acceptor> acceptor_;
   uint64_t acceptor_generation_{0};
+  struct pending_accept final {
+    asio::local::stream_protocol::socket socket;
+    notification_scope::token notification_token;
+  };
+  std::optional<pending_accept> pending_accept_; // only accessed on the I/O thread
+
   // Remember the absolute path resolved when the socket file was created.
   // If a symlink in an intermediate directory changes while the server is
   // running, resolving socket_file_path_ again may produce a different path.

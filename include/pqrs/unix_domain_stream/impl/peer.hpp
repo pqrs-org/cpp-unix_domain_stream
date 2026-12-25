@@ -184,6 +184,12 @@ public:
     return closed_on_executor_.load();
   }
 
+  // A health probe keeps its slot until the server removes the closed peer.
+  // Access only on the socket executor.
+  [[nodiscard]] bool is_health_check_peer() const noexcept {
+    return close_after_write_;
+  }
+
   // Called on the socket executor by the client or server.
   [[nodiscard]] bool is_open() const noexcept {
     return socket_.is_open();

@@ -1,3 +1,4 @@
+#include "test_expectations.hpp"
 #include <array>
 #include <asio/local/connect_pair.hpp>
 #include <atomic>
@@ -58,6 +59,10 @@ public:
     return p.pending_receive_count_->load();
   }
 
+  static void mark_health_check_peer(peer& p) {
+    p.close_after_write_ = true;
+  }
+
   static void handle_error(peer& p, const asio::error_code& error) {
     p.handle_error(error);
   }
@@ -96,6 +101,42 @@ public:
 class server_test_access final {
 public:
   static void bind(server_state& server) { server.bind(); }
+
+  // Model the probe taking the last slot before the current accept completes.
+  // No listener is bound, so this controls the accept ordering deterministically.
+  static std::array<bool, 3> exercise_probe_contention(
+      server_state& server, bool resume, bool finishing_probe, std::vector<asio::local::stream_protocol::socket>& remote_sockets) {
+    auto& io = runtime_test_access::get_io_context();
+    auto accept_pair = [&] {
+      asio::local::stream_protocol::socket accepted(io);
+      remote_sockets.emplace_back(io);
+      asio::local::connect_pair(accepted, remote_sockets.back());
+      server.handle_accepted_socket(std::move(accepted), server.notification_scope_.capture());
+    };
+    accept_pair();
+    const auto first = server.peers_.begin()->first;
+    if (finishing_probe) {
+      peer_test_access::mark_health_check_peer(*server.peers_.at(first));
+    } else {
+      server.socket_path_health_check_timeout_ = std::make_shared<asio::steady_timer>(io);
+    }
+    accept_pair();
+    const bool deferred = server.pending_accept_.has_value() && server.peers_.size() == 1;
+    bool resumed = true;
+    if (resume) {
+      server.close_peer(first);
+      resumed = !server.pending_accept_ && server.peers_.size() == 1 && !server.peers_.contains(first);
+      accept_pair();
+    }
+    // Once a finishing probe has been removed, an ordinary full peer slot
+    // rejects the next socket instead of deferring it.
+    const bool still_probing = !resume || !finishing_probe;
+    return {deferred, resumed, server.pending_accept_.has_value() == still_probing};
+  }
+
+  static void start_notifications(server_state& server) {
+    server.notification_scope_.start();
+  }
 
   // Call on the I/O runtime thread.
   static std::weak_ptr<peer> get_peer(server_state& server, peer_id id) {
@@ -389,6 +430,7 @@ int main() {
   using pqrs::unix_domain_stream::submission_result;
 
   "unix_domain_stream::factory_retains_handlers_before_automatic_startup"_test = [] {
+    test_expectations expect;
     using namespace pqrs::unix_domain_stream;
     auto source = std::make_shared<pqrs::dispatcher::hardware_time_source>();
     auto dispatcher = std::make_shared<pqrs::dispatcher::dispatcher>(source);
@@ -415,6 +457,7 @@ int main() {
   };
 
   "unix_domain_stream::destruction_discards_queued_startup_handlers"_test = [] {
+    test_expectations expect;
     using namespace pqrs::unix_domain_stream;
     for (bool invalid_path : {false, true}) {
       auto source = std::make_shared<pqrs::dispatcher::hardware_time_source>();
@@ -461,6 +504,7 @@ int main() {
   };
 
   "unix_domain_stream::destruction_discards_pending_request_callbacks"_test = [] {
+    test_expectations expect;
     using namespace pqrs::unix_domain_stream;
     auto source = std::make_shared<pqrs::dispatcher::hardware_time_source>();
     auto dispatcher = std::make_shared<pqrs::dispatcher::dispatcher>(source);
@@ -513,6 +557,7 @@ int main() {
   };
 
   "unix_domain_stream::connect_handles_owner_destruction_during_copy"_test = [] {
+    test_expectations expect;
     auto time_source = std::make_shared<pqrs::dispatcher::pseudo_time_source>();
     auto dispatcher = std::make_shared<pqrs::dispatcher::dispatcher>(time_source);
 
@@ -555,6 +600,7 @@ int main() {
   };
 
   "unix_domain_stream::server_destruction_after_bind_failed"_test = [] {
+    test_expectations expect;
     auto time_source = std::make_shared<pqrs::dispatcher::hardware_time_source>();
     auto dispatcher = std::make_shared<pqrs::dispatcher::dispatcher>(time_source);
     std::promise<void> destroyed;
@@ -583,6 +629,7 @@ int main() {
   };
 
   "unix_domain_stream::bind_preserves_regular_files"_test = [] {
+    test_expectations expect;
     auto time_source = std::make_shared<pqrs::dispatcher::hardware_time_source>();
     auto dispatcher = std::make_shared<pqrs::dispatcher::dispatcher>(time_source);
     prepare_socket_file_path(server_socket_file_path);
@@ -623,6 +670,7 @@ int main() {
   };
 
   "unix_domain_stream::grouped_subscription_lifetime"_test = [] {
+    test_expectations expect;
     auto time_source = std::make_shared<pqrs::dispatcher::hardware_time_source>();
     auto dispatcher = std::make_shared<pqrs::dispatcher::dispatcher>(time_source);
     prepare_socket_file_path(server_socket_file_path);
@@ -677,6 +725,7 @@ int main() {
   };
 
   "constructor verifier copy exception"_test = [] {
+    test_expectations expect;
     struct throwing_verifier {
       throwing_verifier() = default;
       throwing_verifier(const throwing_verifier&) {
@@ -701,6 +750,7 @@ int main() {
   };
 
   "unix_domain_stream::empty_peer_verifier_is_rejected_at_construction"_test = [] {
+    test_expectations expect;
     using namespace pqrs::unix_domain_stream;
     auto source = std::make_shared<pqrs::dispatcher::pseudo_time_source>();
     auto dispatcher = std::make_shared<pqrs::dispatcher::dispatcher>(source);
@@ -734,6 +784,7 @@ int main() {
   };
 
   "unix_domain_stream::request_manager_ignores_completed_request_timeout"_test = [] {
+    test_expectations expect;
     std::cout << "TEST_CASE(unix_domain_stream::request_manager_ignores_completed_request_timeout)" << std::endl;
 
     enum class completion { response,
@@ -764,7 +815,7 @@ int main() {
               requests.complete(1, id, {}, std::make_shared<const std::vector<uint8_t>>());
               break;
             case completion::late_response:
-              requests.complete_response(1, id, {}, [] {
+              requests.complete_response(1, id, {}, [&expect] {
                 expect(false) << "a late response must not reserve a delivery slot";
                 return std::shared_ptr<const void>{};
               });
@@ -803,6 +854,7 @@ int main() {
   };
 
   "unix_domain_stream::io_timeouts_handle_extreme_millisecond_values"_test = [] {
+    test_expectations expect;
     using namespace pqrs::unix_domain_stream::impl;
     using namespace std::chrono_literals;
     using std::chrono::milliseconds;
@@ -852,6 +904,7 @@ int main() {
   };
 
   "unix_domain_stream::long_dispatcher_intervals_preserve_the_deadline"_test = [] {
+    test_expectations expect;
     using namespace pqrs::unix_domain_stream::impl;
     using namespace std::chrono_literals;
 
@@ -888,6 +941,7 @@ int main() {
   };
 
   "unix_domain_stream::maximum_dispatcher_intervals_do_not_retry_immediately"_test = [] {
+    test_expectations expect;
     using namespace pqrs::unix_domain_stream;
     using namespace std::chrono_literals;
 
@@ -953,6 +1007,7 @@ int main() {
   };
 
   "unix_domain_stream::options_parameters"_test = [] {
+    test_expectations expect;
     std::cout << "TEST_CASE(unix_domain_stream::options_parameters)" << std::endl;
 
     pqrs::unix_domain_stream::common_options::parameters common_parameters{
@@ -1002,6 +1057,7 @@ int main() {
   };
 
   "unix_domain_stream::queue_limits_and_timeouts_must_be_positive"_test = [] {
+    test_expectations expect;
     using namespace pqrs::unix_domain_stream;
     using namespace std::chrono_literals;
     auto time_source = std::make_shared<pqrs::dispatcher::hardware_time_source>();
@@ -1075,6 +1131,7 @@ int main() {
   };
 
   "unix_domain_stream::empty_request_completion_is_rejected"_test = [] {
+    test_expectations expect;
     auto time_source = std::make_shared<pqrs::dispatcher::hardware_time_source>();
     auto dispatcher = std::make_shared<pqrs::dispatcher::dispatcher>(time_source);
     auto client = make_transport<pqrs::unix_domain_stream::client>(dispatcher, server_socket_file_path);
@@ -1093,6 +1150,7 @@ int main() {
                                std::function<void(pqrs::unix_domain_stream::peer_id, pqrs::unix_domain_stream::request_id, received_payload)>>);
 
   "unix_domain_stream::operation_deadline_ignores_queued_expiration"_test = [] {
+    test_expectations expect;
     for (bool rearm : {false, true}) {
       asio::io_context io_ctx;
       pqrs::unix_domain_stream::impl::operation_deadline deadline(io_ctx.get_executor());
@@ -1123,6 +1181,7 @@ int main() {
   };
 
   "unix_domain_stream::bounds_pending_send_submissions"_test = [] {
+    test_expectations expect;
     asio::io_context io_context;
     pqrs::unix_domain_stream::impl::send_submission_queue queue(2, 4);
     size_t processed = 0;
@@ -1161,6 +1220,7 @@ int main() {
   };
 
   "unix_domain_stream::pending_send_congestion_reconnects_only_the_affected_peer"_test = [] {
+    test_expectations expect;
     using namespace pqrs::unix_domain_stream;
     using namespace std::chrono_literals;
 
@@ -1328,6 +1388,7 @@ int main() {
   };
 
   "unix_domain_stream::receive_delivery_reservations_span_peers_and_disconnects"_test = [] {
+    test_expectations expect;
     using namespace pqrs::unix_domain_stream;
     auto source = std::make_shared<pqrs::dispatcher::hardware_time_source>();
     auto dispatcher = std::make_shared<pqrs::dispatcher::dispatcher>(source);
@@ -1367,6 +1428,7 @@ int main() {
   };
 
   "unix_domain_stream::receive_delivery_is_bounded_while_dispatcher_is_blocked"_test = [] {
+    test_expectations expect;
     using namespace pqrs::unix_domain_stream;
     using namespace std::chrono_literals;
 
@@ -1521,6 +1583,7 @@ int main() {
   };
 
   "unix_domain_stream::responses_share_the_receive_delivery_limit"_test = [] {
+    test_expectations expect;
     using namespace pqrs::unix_domain_stream;
     using namespace std::chrono_literals;
 
@@ -1650,6 +1713,7 @@ int main() {
   };
 
   "unix_domain_stream::pending_request_limit_reconnects_only_the_affected_peer"_test = [] {
+    test_expectations expect;
     using namespace pqrs::unix_domain_stream;
     using namespace std::chrono_literals;
 
@@ -1755,7 +1819,7 @@ int main() {
             }
             return result;
           };
-          auto check = [](auto result, const asio::error_code& expected_error, const auto& payload) {
+          auto check = [&expect](auto result, const asio::error_code& expected_error, const auto& payload) {
             if (expect(result.wait_for(3s) == std::future_status::ready)) {
               auto [error, data] = result.get();
               expect(error == expected_error);
@@ -1790,6 +1854,7 @@ int main() {
   };
 
   "unix_domain_stream::destruction_waits_for_io_and_allows_dispatcher_termination"_test = [] {
+    test_expectations expect;
     using namespace pqrs::unix_domain_stream;
     using namespace std::chrono_literals;
     for (bool destroy_on_dispatcher : {false, true}) {
@@ -1838,6 +1903,7 @@ int main() {
   };
 
   "unix_domain_stream::destroying_one_transport_leaves_other_connections_running"_test = [] {
+    test_expectations expect;
     using namespace pqrs::unix_domain_stream;
     auto clock = std::make_shared<pqrs::dispatcher::hardware_time_source>();
     auto dispatcher = std::make_shared<pqrs::dispatcher::dispatcher>(clock);
@@ -1867,6 +1933,7 @@ int main() {
   };
 
   "unix_domain_stream::server_cleanup_uses_bound_socket_path"_test = [] {
+    test_expectations expect;
     std::cout << "TEST_CASE(unix_domain_stream::server_cleanup_uses_bound_socket_path)" << std::endl;
 
     // Removing or retargeting the parent symlink must not orphan the old socket.
@@ -1962,6 +2029,7 @@ int main() {
   };
 
   "unix_domain_stream::old_server_shutdown_does_not_remove_new_server_socket_path"_test = [] {
+    test_expectations expect;
     std::cout << "TEST_CASE(unix_domain_stream::old_server_shutdown_does_not_remove_new_server_socket_path)" << std::endl;
 
     auto time_source = std::make_shared<pqrs::dispatcher::hardware_time_source>();
@@ -2078,6 +2146,7 @@ int main() {
   };
 
   "unix_domain_stream::notification_scope_cancels_sessions_not_results"_test = [] {
+    test_expectations expect;
     std::cout << "TEST_CASE(unix_domain_stream::notification_scope_cancels_sessions_not_results)" << std::endl;
 
     auto time_source = std::make_shared<pqrs::dispatcher::hardware_time_source>();
@@ -2137,6 +2206,7 @@ int main() {
   };
 
   "unix_domain_stream::client_discards_stale_data_but_completes_requests"_test = [] {
+    test_expectations expect;
     std::cout << "TEST_CASE(unix_domain_stream::client_discards_stale_data_but_completes_requests)" << std::endl;
 
     auto time_source = std::make_shared<pqrs::dispatcher::hardware_time_source>();
@@ -2264,6 +2334,7 @@ int main() {
   };
 
   "unix_domain_stream::invalid_socket_path_reports_error"_test = [] {
+    test_expectations expect;
     auto embedded_nul = server_socket_file_path.native();
     embedded_nul.push_back(std::filesystem::path::value_type{});
     embedded_nul += ".suffix";
@@ -2338,6 +2409,7 @@ int main() {
   };
 
   "unix_domain_stream::client_discards_connected_after_invalidate"_test = [] {
+    test_expectations expect;
     std::cout << "TEST_CASE(unix_domain_stream::client_discards_connected_after_invalidate)" << std::endl;
 
     // Invalidation discards stale connected notifications before reconnecting.
@@ -2438,6 +2510,7 @@ int main() {
   };
 
   "unix_domain_stream::client_server"_test = [] {
+    test_expectations expect;
     std::cout << "TEST_CASE(unix_domain_stream::client_server)" << std::endl;
 
     auto time_source = std::make_shared<pqrs::dispatcher::hardware_time_source>();
@@ -2528,6 +2601,7 @@ int main() {
   };
 
   "unix_domain_stream::delivers pending data before session_ended"_test = [] {
+    test_expectations expect;
     using namespace std::chrono_literals;
 
     for (bool server_receives : {false, true}) {
@@ -2640,6 +2714,7 @@ int main() {
   };
 
   "unix_domain_stream::correlates failures accepted before session_started"_test = [] {
+    test_expectations expect;
     using namespace pqrs::unix_domain_stream;
 
     for (bool invalidate_before_announcement : {false, true}) {
@@ -2748,6 +2823,7 @@ int main() {
   };
 
   "unix_domain_stream::session_ended preserves the first close reason"_test = [] {
+    test_expectations expect;
     enum class close_operation {
       close_server_peer,
       stop_server,
@@ -2854,6 +2930,7 @@ int main() {
   };
 
   "unix_domain_stream::client_close_is_not_peer_error"_test = [] {
+    test_expectations expect;
     std::cout << "TEST_CASE(unix_domain_stream::client_close_is_not_peer_error)" << std::endl;
 
     auto time_source = std::make_shared<pqrs::dispatcher::hardware_time_source>();
@@ -2934,6 +3011,7 @@ int main() {
   };
 
   "unix_domain_stream::server_destroyed_while_write_queue_is_active"_test = [] {
+    test_expectations expect;
     std::cout << "TEST_CASE(unix_domain_stream::server_destroyed_while_write_queue_is_active)" << std::endl;
 
     auto time_source = std::make_shared<pqrs::dispatcher::hardware_time_source>();
@@ -3102,6 +3180,7 @@ int main() {
   };
 
   "unix_domain_stream::connected_client_survives_socket_file_removal"_test = [] {
+    test_expectations expect;
     std::cout << "TEST_CASE(unix_domain_stream::connected_client_survives_socket_file_removal)" << std::endl;
 
     auto time_source = std::make_shared<pqrs::dispatcher::hardware_time_source>();
@@ -3204,6 +3283,7 @@ int main() {
   };
 
   "unix_domain_stream::server_removes_stale_socket_file_on_start"_test = [] {
+    test_expectations expect;
     std::cout << "TEST_CASE(unix_domain_stream::server_removes_stale_socket_file_on_start)" << std::endl;
 
     auto time_source = std::make_shared<pqrs::dispatcher::hardware_time_source>();
@@ -3305,6 +3385,7 @@ int main() {
   };
 
   "unix_domain_stream::server_bind_retry_interval"_test = [] {
+    test_expectations expect;
     std::cout << "TEST_CASE(unix_domain_stream::server_bind_retry_interval)" << std::endl;
 
     auto time_source = std::make_shared<pqrs::dispatcher::hardware_time_source>();
@@ -3359,6 +3440,7 @@ int main() {
   };
 
   "unix_domain_stream::server_bind_retry_zero_interval"_test = [] {
+    test_expectations expect;
     std::cout << "TEST_CASE(unix_domain_stream::server_bind_retry_zero_interval)" << std::endl;
 
     auto time_source = std::make_shared<pqrs::dispatcher::hardware_time_source>();
@@ -3407,6 +3489,7 @@ int main() {
   };
 
   "unix_domain_stream::verify_peer_runs_on_dispatcher"_test = [] {
+    test_expectations expect;
     std::cout << "TEST_CASE(unix_domain_stream::verify_peer_runs_on_dispatcher)" << std::endl;
 
     auto time_source = std::make_shared<pqrs::dispatcher::hardware_time_source>();
@@ -3491,6 +3574,7 @@ int main() {
   };
 
   "unix_domain_stream::server_exposes_send_targets_after_verification"_test = [] {
+    test_expectations expect;
     using namespace pqrs::unix_domain_stream;
     using namespace std::chrono_literals;
     using access = impl::server_test_access;
@@ -3571,6 +3655,7 @@ int main() {
   };
 
   "unix_domain_stream::server_drops_unverified_peer_data"_test = [] {
+    test_expectations expect;
     std::cout << "TEST_CASE(unix_domain_stream::server_drops_unverified_peer_data)" << std::endl;
 
     auto time_source = std::make_shared<pqrs::dispatcher::hardware_time_source>();
@@ -3683,6 +3768,7 @@ int main() {
   };
 
   "unix_domain_stream::client_peer_verification_failed"_test = [] {
+    test_expectations expect;
     std::cout << "TEST_CASE(unix_domain_stream::client_peer_verification_failed)" << std::endl;
 
     auto time_source = std::make_shared<pqrs::dispatcher::hardware_time_source>();
@@ -3747,6 +3833,7 @@ int main() {
   };
 
   "unix_domain_stream::throwing_verifier_rejects_the_connection_and_allows_retry"_test = [] {
+    test_expectations expect;
     using namespace pqrs::unix_domain_stream;
 
     for (bool server_verifies : {false, true}) {
@@ -3825,6 +3912,7 @@ int main() {
   };
 
   "unix_domain_stream::peer_dispatcher_callbacks_do_not_keep_peer_alive"_test = [] {
+    test_expectations expect;
     std::cout << "TEST_CASE(unix_domain_stream::peer_dispatcher_callbacks_do_not_keep_peer_alive)" << std::endl;
 
     auto time_source = std::make_shared<pqrs::dispatcher::hardware_time_source>();
@@ -3896,6 +3984,7 @@ int main() {
   };
 
   "unix_domain_stream::peer_close_cancels_timers_when_socket_is_closed"_test = [] {
+    test_expectations expect;
     std::cout << "TEST_CASE(unix_domain_stream::peer_close_cancels_timers_when_socket_is_closed)" << std::endl;
 
     auto time_source = std::make_shared<pqrs::dispatcher::hardware_time_source>();
@@ -3938,6 +4027,7 @@ int main() {
   };
 
   "unix_domain_stream::peer_reports_only_the_first_terminal_error"_test = [] {
+    test_expectations expect;
     using namespace pqrs::unix_domain_stream::impl;
     auto time_source = std::make_shared<pqrs::dispatcher::hardware_time_source>();
     auto dispatcher = std::make_shared<pqrs::dispatcher::dispatcher>(time_source);
@@ -3972,6 +4062,7 @@ int main() {
   };
 
   "unix_domain_stream::closing_a_retained_peer_releases_its_buffers"_test = [] {
+    test_expectations expect;
     using namespace pqrs::unix_domain_stream::impl;
     using namespace std::chrono_literals;
 
@@ -4036,6 +4127,7 @@ int main() {
   };
 
   "unix_domain_stream::invalid_initial_frames_do_not_make_the_peer_ready"_test = [] {
+    test_expectations expect;
     using namespace pqrs::unix_domain_stream::impl;
     using namespace std::chrono_literals;
     auto time_source = std::make_shared<pqrs::dispatcher::hardware_time_source>();
@@ -4082,6 +4174,7 @@ int main() {
   };
 
   "unix_domain_stream::a_slow_health_check_reply_keeps_the_connection_internal"_test = [] {
+    test_expectations expect;
     using namespace pqrs::unix_domain_stream::impl;
     using namespace std::chrono_literals;
     auto time_source = std::make_shared<pqrs::dispatcher::hardware_time_source>();
@@ -4123,6 +4216,7 @@ int main() {
   };
 
   "unix_domain_stream::expired_request_closes_peer_before_its_write_starts"_test = [] {
+    test_expectations expect;
     using namespace pqrs::unix_domain_stream;
     using namespace pqrs::unix_domain_stream::impl;
     using namespace std::chrono_literals;
@@ -4177,6 +4271,7 @@ int main() {
   };
 
   "unix_domain_stream::client_async_request"_test = [] {
+    test_expectations expect;
     std::cout << "TEST_CASE(unix_domain_stream::client_async_request)" << std::endl;
 
     auto time_source = std::make_shared<pqrs::dispatcher::hardware_time_source>();
@@ -4282,6 +4377,7 @@ int main() {
   };
 
   "unix_domain_stream::client_async_request_timeout"_test = [] {
+    test_expectations expect;
     std::cout << "TEST_CASE(unix_domain_stream::client_async_request_timeout)" << std::endl;
 
     auto time_source = std::make_shared<pqrs::dispatcher::hardware_time_source>();
@@ -4376,6 +4472,7 @@ int main() {
   };
 
   "unix_domain_stream::client_async_request_timeout_restores_communication_after_reconnect"_test = [] {
+    test_expectations expect;
     std::cout << "TEST_CASE(unix_domain_stream::client_async_request_timeout_restores_communication_after_reconnect)" << std::endl;
 
     auto time_source = std::make_shared<pqrs::dispatcher::hardware_time_source>();
@@ -4505,6 +4602,7 @@ int main() {
   };
 
   "unix_domain_stream::client_async_request_not_connected"_test = [] {
+    test_expectations expect;
     std::cout << "TEST_CASE(unix_domain_stream::client_async_request_not_connected)" << std::endl;
 
     auto time_source = std::make_shared<pqrs::dispatcher::hardware_time_source>();
@@ -4518,7 +4616,7 @@ int main() {
                                                                    server_socket_file_path,
                                                                    options);
 
-    expect(client->async_request(std::vector<uint8_t>{1}, [](pqrs::unix_domain_stream::request_result) {
+    expect(client->async_request(std::vector<uint8_t>{1}, [&expect](pqrs::unix_domain_stream::request_result) {
       expect(false) << "a rejected request must not invoke its completion";
     }) == submission_result::retryable);
 
@@ -4528,6 +4626,7 @@ int main() {
   };
 
   "unix_domain_stream::async_request_moves_completion_through_async_queues"_test = [] {
+    test_expectations expect;
     using namespace pqrs::unix_domain_stream;
     using namespace std::chrono_literals;
 
@@ -4635,6 +4734,7 @@ int main() {
   };
 
   "unix_domain_stream::client_submissions_do_not_cross_a_reconnect"_test = [] {
+    test_expectations expect;
     using namespace pqrs::unix_domain_stream;
     using namespace std::chrono_literals;
 
@@ -4731,6 +4831,7 @@ int main() {
   };
 
   "unix_domain_stream::client_reply_stays_on_request_connection"_test = [] {
+    test_expectations expect;
     using namespace pqrs::unix_domain_stream;
     auto time_source = std::make_shared<pqrs::dispatcher::hardware_time_source>();
     auto dispatcher = std::make_shared<pqrs::dispatcher::dispatcher>(time_source);
@@ -4767,7 +4868,7 @@ int main() {
 
     auto start_request = [&](auto& server, uint8_t data, auto& result) {
       return server->connect({
-          .session_started = [server_ptr = server.operator->(), data, result_ptr = &result](const auto& context, const auto&) {
+          .session_started = [server_ptr = server.operator->(), data, result_ptr = &result, &expect](const auto& context, const auto&) {
             auto id = context.peer.value();
             expect(server_ptr->async_request(id, {data}, [result_ptr](pqrs::unix_domain_stream::request_result completion_result) {
               auto [error, response] = split_request_result(std::move(completion_result));
@@ -4829,6 +4930,7 @@ int main() {
   };
 
   "unix_domain_stream::requests_expired_in_submission_queue_close_connection"_test = [] {
+    test_expectations expect;
     using namespace pqrs::unix_domain_stream;
     using namespace std::chrono_literals;
 
@@ -4951,6 +5053,7 @@ int main() {
   };
 
   "unix_domain_stream::request_reply_beats_deadline_while_dispatcher_is_busy"_test = [] {
+    test_expectations expect;
     using namespace pqrs::unix_domain_stream;
     using namespace std::chrono_literals;
     for (bool server_requests : {false, true}) {
@@ -5053,6 +5156,7 @@ int main() {
   };
 
   "unix_domain_stream::remote_close_completes_requests_while_dispatcher_is_busy"_test = [] {
+    test_expectations expect;
     using namespace pqrs::unix_domain_stream;
     using namespace std::chrono_literals;
 
@@ -5162,6 +5266,7 @@ int main() {
   };
 
   "unix_domain_stream::health_check_completes_while_dispatcher_is_busy"_test = [] {
+    test_expectations expect;
     using namespace pqrs::unix_domain_stream;
     using namespace std::chrono_literals;
     using access = impl::server_test_access;
@@ -5210,6 +5315,7 @@ int main() {
   };
 
   "unix_domain_stream::shutdown_preserves_replacement_socket_file"_test = [] {
+    test_expectations expect;
     using namespace pqrs::unix_domain_stream;
     auto time_source = std::make_shared<pqrs::dispatcher::hardware_time_source>();
     auto dispatcher = std::make_shared<pqrs::dispatcher::dispatcher>(time_source);
@@ -5257,6 +5363,7 @@ int main() {
   };
 
   "unix_domain_stream::server_async_request"_test = [] {
+    test_expectations expect;
     std::cout << "TEST_CASE(unix_domain_stream::server_async_request)" << std::endl;
 
     auto time_source = std::make_shared<pqrs::dispatcher::hardware_time_source>();
@@ -5373,6 +5480,7 @@ int main() {
   };
 
   "unix_domain_stream::server_async_request_ignores_response_from_other_peer"_test = [] {
+    test_expectations expect;
     std::cout << "TEST_CASE(unix_domain_stream::server_async_request_ignores_response_from_other_peer)" << std::endl;
 
     auto time_source = std::make_shared<pqrs::dispatcher::hardware_time_source>();
@@ -5505,6 +5613,7 @@ int main() {
   };
 
   "unix_domain_stream::server_async_request_timeout"_test = [] {
+    test_expectations expect;
     std::cout << "TEST_CASE(unix_domain_stream::server_async_request_timeout)" << std::endl;
 
     auto time_source = std::make_shared<pqrs::dispatcher::hardware_time_source>();
@@ -5605,6 +5714,7 @@ int main() {
   };
 
   "unix_domain_stream::server_async_request_timeout_restores_communication_after_reconnect"_test = [] {
+    test_expectations expect;
     std::cout << "TEST_CASE(unix_domain_stream::server_async_request_timeout_restores_communication_after_reconnect)" << std::endl;
 
     auto time_source = std::make_shared<pqrs::dispatcher::hardware_time_source>();
@@ -5741,6 +5851,7 @@ int main() {
   };
 
   "unix_domain_stream::server_async_request_timeout_closes_only_target_peer"_test = [] {
+    test_expectations expect;
     std::cout << "TEST_CASE(unix_domain_stream::server_async_request_timeout_closes_only_target_peer)" << std::endl;
 
     auto time_source = std::make_shared<pqrs::dispatcher::hardware_time_source>();
@@ -5885,6 +5996,7 @@ int main() {
   };
 
   "unix_domain_stream::server_async_request_timeout_completes_same_peer_pending_requests"_test = [] {
+    test_expectations expect;
     std::cout << "TEST_CASE(unix_domain_stream::server_async_request_timeout_completes_same_peer_pending_requests)" << std::endl;
 
     auto time_source = std::make_shared<pqrs::dispatcher::hardware_time_source>();
@@ -5995,6 +6107,7 @@ int main() {
   };
 
   "unix_domain_stream::server_shutdown_discards_pending_peer_ready"_test = [] {
+    test_expectations expect;
     std::cout << "TEST_CASE(unix_domain_stream::server_shutdown_discards_pending_peer_ready)" << std::endl;
 
     // Shutdown must discard an already queued peer-ready notification.
@@ -6090,6 +6203,7 @@ int main() {
   };
 
   "unix_domain_stream::server_local_close_cleans_up_before_peer_notification"_test = [] {
+    test_expectations expect;
     std::cout << "TEST_CASE(unix_domain_stream::server_local_close_cleans_up_before_peer_notification)" << std::endl;
 
     // Both explicit close and request timeout must clean up even when the
@@ -6193,6 +6307,7 @@ int main() {
   };
 
   "unix_domain_stream::server_peer_closed_follows_socket_close"_test = [] {
+    test_expectations expect;
     std::cout << "TEST_CASE(unix_domain_stream::server_peer_closed_follows_socket_close)" << std::endl;
 
     // Connect a raw socket so peer_closed can verify EOF at notification time.
@@ -6266,6 +6381,7 @@ int main() {
   };
 
   "unix_domain_stream::server_async_request_close_peer"_test = [] {
+    test_expectations expect;
     std::cout << "TEST_CASE(unix_domain_stream::server_async_request_close_peer)" << std::endl;
 
     auto time_source = std::make_shared<pqrs::dispatcher::hardware_time_source>();
@@ -6361,6 +6477,7 @@ int main() {
   };
 
   "unix_domain_stream::server_async_request_peer_closed"_test = [] {
+    test_expectations expect;
     std::cout << "TEST_CASE(unix_domain_stream::server_async_request_peer_closed)" << std::endl;
 
     auto time_source = std::make_shared<pqrs::dispatcher::hardware_time_source>();
@@ -6455,6 +6572,7 @@ int main() {
   };
 
   "unix_domain_stream::server_async_request_not_connected"_test = [] {
+    test_expectations expect;
     std::cout << "TEST_CASE(unix_domain_stream::server_async_request_not_connected)" << std::endl;
 
     auto time_source = std::make_shared<pqrs::dispatcher::hardware_time_source>();
@@ -6468,7 +6586,7 @@ int main() {
                                                                    server_socket_file_path,
                                                                    options);
 
-    expect(server->async_request(1, std::vector<uint8_t>{1}, [](pqrs::unix_domain_stream::request_result) {
+    expect(server->async_request(1, std::vector<uint8_t>{1}, [&expect](pqrs::unix_domain_stream::request_result) {
       expect(false) << "a rejected request must not invoke its completion";
     }) == submission_result::permanent_failure);
 
@@ -6478,6 +6596,7 @@ int main() {
   };
 
   "unix_domain_stream::client_reconnect_interval"_test = [] {
+    test_expectations expect;
     std::cout << "TEST_CASE(unix_domain_stream::client_reconnect_interval)" << std::endl;
 
     auto time_source = std::make_shared<pqrs::dispatcher::hardware_time_source>();
@@ -6529,6 +6648,7 @@ int main() {
   };
 
   "unix_domain_stream::client_reconnect_zero_interval"_test = [] {
+    test_expectations expect;
     std::cout << "TEST_CASE(unix_domain_stream::client_reconnect_zero_interval)" << std::endl;
 
     auto time_source = std::make_shared<pqrs::dispatcher::hardware_time_source>();
@@ -6574,6 +6694,7 @@ int main() {
   };
 
   "unix_domain_stream::client_reconnect"_test = [] {
+    test_expectations expect;
     std::cout << "TEST_CASE(unix_domain_stream::client_reconnect)" << std::endl;
 
     auto time_source = std::make_shared<pqrs::dispatcher::hardware_time_source>();
@@ -6644,6 +6765,7 @@ int main() {
   };
 
   "unix_domain_stream::client_invalidate_connection"_test = [] {
+    test_expectations expect;
     std::cout << "TEST_CASE(unix_domain_stream::client_invalidate_connection)" << std::endl;
 
     auto time_source = std::make_shared<pqrs::dispatcher::hardware_time_source>();
@@ -6725,6 +6847,7 @@ int main() {
   };
 
   "unix_domain_stream::client_invalidate_connection_before_server_start"_test = [] {
+    test_expectations expect;
     std::cout << "TEST_CASE(unix_domain_stream::client_invalidate_connection_before_server_start)" << std::endl;
 
     auto time_source = std::make_shared<pqrs::dispatcher::hardware_time_source>();
@@ -6801,6 +6924,7 @@ int main() {
   };
 
   "unix_domain_stream::oversized_submissions_leave_the_connection_open"_test = [] {
+    test_expectations expect;
     using namespace pqrs::unix_domain_stream;
     using namespace std::chrono_literals;
 
@@ -6901,6 +7025,7 @@ int main() {
   };
 
   "unix_domain_stream::message_limit_handles_zero_and_size_max"_test = [] {
+    test_expectations expect;
     using namespace pqrs::unix_domain_stream;
     using namespace std::chrono_literals;
 
@@ -6982,6 +7107,7 @@ int main() {
   };
 
   "unix_domain_stream::server_ignores_old_accept_completion_after_rebind"_test = [] {
+    test_expectations expect;
     using namespace pqrs::unix_domain_stream;
     using access = impl::server_test_access;
     using stream = asio::local::stream_protocol;
@@ -7041,6 +7167,7 @@ int main() {
   };
 
   "unix_domain_stream::server_ignores_old_health_check"_test = [] {
+    test_expectations expect;
     std::cout << "TEST_CASE(unix_domain_stream::server_ignores_old_health_check)" << std::endl;
 
     enum class late_event { response,
@@ -7220,6 +7347,7 @@ int main() {
   };
 
   "unix_domain_stream::server_socket_path_health_check"_test = [] {
+    test_expectations expect;
     std::cout << "TEST_CASE(unix_domain_stream::server_socket_path_health_check)" << std::endl;
 
     auto time_source = std::make_shared<pqrs::dispatcher::hardware_time_source>();
@@ -7322,6 +7450,7 @@ int main() {
   };
 
   "unix_domain_stream::read_timeout"_test = [] {
+    test_expectations expect;
     std::cout << "TEST_CASE(unix_domain_stream::read_timeout)" << std::endl;
 
     auto time_source = std::make_shared<pqrs::dispatcher::hardware_time_source>();
@@ -7397,6 +7526,7 @@ int main() {
   };
 
   "unix_domain_stream::malformed_frame"_test = [] {
+    test_expectations expect;
     std::cout << "TEST_CASE(unix_domain_stream::malformed_frame)" << std::endl;
 
     auto time_source = std::make_shared<pqrs::dispatcher::hardware_time_source>();
@@ -7572,6 +7702,7 @@ int main() {
   };
 
   "unix_domain_stream::heartbeat_timeout"_test = [] {
+    test_expectations expect;
     std::cout << "TEST_CASE(unix_domain_stream::heartbeat_timeout)" << std::endl;
 
     auto time_source = std::make_shared<pqrs::dispatcher::hardware_time_source>();
@@ -7653,6 +7784,7 @@ int main() {
   };
 
   "unix_domain_stream::heartbeat"_test = [] {
+    test_expectations expect;
     std::cout << "TEST_CASE(unix_domain_stream::heartbeat)" << std::endl;
 
     auto time_source = std::make_shared<pqrs::dispatcher::hardware_time_source>();
@@ -7744,6 +7876,7 @@ int main() {
   };
 
   "unix_domain_stream::session_guards_reject_stale_submissions"_test = [] {
+    test_expectations expect;
     using namespace pqrs::unix_domain_stream;
     auto clock = std::make_shared<pqrs::dispatcher::hardware_time_source>();
     auto dispatcher = std::make_shared<pqrs::dispatcher::dispatcher>(clock);
@@ -7815,6 +7948,7 @@ int main() {
   };
 
   "unix_domain_stream::callback_exceptions_stop_only_the_affected_transport"_test = [] {
+    test_expectations expect;
     using namespace pqrs::unix_domain_stream;
     for (bool server_fails : {false, true}) {
       for (bool completion_throws : {false, true}) {
@@ -7884,7 +8018,7 @@ int main() {
           return connected && id != 0;
         })) << fatal;
         if (completion_throws) {
-          const auto callback = [](request_result result) {
+          const auto callback = [&expect](request_result result) {
             expect(static_cast<bool>(result));
             throw std::runtime_error("callback failed");
           };
@@ -7897,7 +8031,7 @@ int main() {
         })) << fatal;
         expect(remaining_notifications.load() == (completion_throws ? 0u : 1u));
         expect((server_fails ? listener->async_send(id, {42}) : connection->async_send({42})) == submission_result::permanent_failure);
-        auto completion = [](request_result) {
+        auto completion = [&expect](request_result) {
           expect(false) << "failed transports must not deliver requests";
         };
         expect((server_fails ? listener->async_request(id, {42}, completion) : connection->async_request({42}, completion)) == submission_result::permanent_failure);
@@ -7911,7 +8045,47 @@ int main() {
     }
   };
 
+  "unix_domain_stream::probe_contention_defers_one_accept_and_shutdown_closes_it"_test = [] {
+    test_expectations expect;
+    using namespace pqrs::unix_domain_stream;
+    using namespace pqrs::unix_domain_stream::impl;
+    for (bool resume : {false, true}) {
+      for (bool finishing_probe : {false, true}) {
+        auto clock = std::make_shared<pqrs::dispatcher::hardware_time_source>();
+        auto dispatcher = std::make_shared<pqrs::dispatcher::dispatcher>(clock);
+        auto owner = state_test_access::make<server_state>(dispatcher, server_socket_file_path,
+                                                           server_options({}, {.max_peer_count = 1}), default_verify_peer);
+        run_on_dispatcher(dispatcher, [&] {
+          server_test_access::start_notifications(*owner);
+        });
+        using observed = std::pair<std::array<bool, 3>, std::vector<asio::local::stream_protocol::socket>>;
+        auto work = std::make_shared<std::packaged_task<observed()>>([&] {
+          std::vector<asio::local::stream_protocol::socket> remotes;
+          auto checks = server_test_access::exercise_probe_contention(*owner, resume, finishing_probe, remotes);
+          return observed{checks, std::move(remotes)};
+        });
+        auto result = work->get_future();
+        asio::post(runtime_test_access::get_io_context(), [work] {
+          (*work)();
+        });
+        auto [checks, remotes] = result.get();
+        for (bool passed : checks) {
+          expect(passed) << "resume=" << resume << " finishing_probe=" << finishing_probe;
+        }
+        owner.reset();
+        for (auto& remote : remotes) {
+          std::array<uint8_t, 1> buffer;
+          asio::error_code error;
+          expect(remote.read_some(asio::buffer(buffer), error) == 0);
+          expect(error == asio::error::eof || error == asio::error::connection_reset);
+        }
+        dispatcher->terminate();
+      }
+    }
+  };
+
   "unix_domain_stream::peer_limit_preserves_existing_connections_and_health_checks"_test = [] {
+    test_expectations expect;
     using namespace pqrs::unix_domain_stream;
     using namespace std::chrono_literals;
     expect(!server_options({}, {.max_peer_count = 0}).validate());
@@ -7969,6 +8143,7 @@ int main() {
   };
 
   "unix_domain_stream::factory_rejects_unavailable_dispatchers"_test = [] {
+    test_expectations expect;
     using namespace pqrs::unix_domain_stream;
     static_assert(std::is_aggregate_v<client::make_parameters>);
     static_assert(std::is_aggregate_v<server::make_parameters>);

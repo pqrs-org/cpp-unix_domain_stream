@@ -23,3 +23,7 @@ target_link_libraries(
   test
   pthread
 )
+
+add_executable(runtime_lifetime runtime_lifetime.cpp)
+target_link_libraries(runtime_lifetime pthread)
+add_dependencies(test runtime_lifetime)

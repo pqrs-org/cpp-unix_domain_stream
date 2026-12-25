@@ -12,7 +12,10 @@
 #include <pqrs/unix_domain_stream.hpp>
 #include <pqrs/unix_domain_stream/impl/operation_deadline.hpp>
 #include <pqrs/unix_domain_stream/impl/protocol.hpp>
+#include <signal.h>
+#include <spawn.h>
 #include <stdexcept>
+#include <sys/wait.h>
 #include <thread>
 #include <type_traits>
 #include <unistd.h>
@@ -37,7 +40,7 @@ class state_test_access final {
 public:
   template <typename State, typename... Args>
   static std::unique_ptr<State> make(Args&&... args) {
-    return std::make_unique<State>(validated_arguments{}, std::forward<Args>(args)..., typename State::handlers{});
+    return std::make_unique<State>(validated_arguments{}, not_null_shared_ptr_t<runtime>{runtime::get_shared_instance()}, std::forward<Args>(args)..., typename State::handlers{});
   }
 };
 
@@ -405,7 +408,9 @@ static_assert(requires(const pqrs::unix_domain_stream::server& value) {
   value.async_close_peer(1);
 });
 
-int main() {
+extern char** environ;
+
+int main(int, char** argv) {
   static_assert(!std::is_constructible_v<pqrs::unix_domain_stream::client,
                                          std::weak_ptr<pqrs::dispatcher::dispatcher>,
                                          const std::filesystem::path&,
@@ -8140,6 +8145,39 @@ int main() {
     second.reset();
     listener.reset();
     dispatcher->terminate();
+  };
+
+  "unix_domain_stream::runtime_survives_global_owners_and_joins_off_io_thread"_test = [&] {
+    test_expectations expect;
+    auto executable = std::filesystem::absolute(argv[0]).parent_path() / "runtime_lifetime";
+    for (const auto mode : {"client", "server", "global", "caller", "dispatcher", "late-create", "late-create-live"}) {
+      auto path = server_socket_file_path.parent_path() / (std::string("runtime-") + mode + ".sock");
+      prepare_socket_file_path(path);
+      std::string command = executable.string(), argument = mode, socket_path = path.string();
+      char* arguments[]{command.data(), argument.data(), socket_path.data(), nullptr};
+      pid_t pid{};
+      expect(posix_spawn(&pid, command.c_str(), nullptr, nullptr, arguments, environ) == 0) << fatal;
+      int status = 0;
+      bool finished = false;
+      const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+      while (std::chrono::steady_clock::now() < deadline) {
+        const auto result = waitpid(pid, &status, WNOHANG);
+        if (result == pid) {
+          finished = true;
+          break;
+        }
+        if (result < 0) { break; }
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+      }
+      if (!finished) {
+        kill(pid, SIGKILL);
+        waitpid(pid, &status, 0);
+      }
+      expect(finished) << mode;
+      expect(WIFEXITED(status) && WEXITSTATUS(status) == 0) << mode;
+      expect(!std::filesystem::exists(path)) << mode;
+      std::filesystem::remove(path);
+    }
   };
 
   "unix_domain_stream::factory_rejects_unavailable_dispatchers"_test = [] {

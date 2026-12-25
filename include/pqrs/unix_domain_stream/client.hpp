@@ -91,6 +91,7 @@ public:
   client_state(const client_state&) = delete;
 
   client_state(validated_arguments,
+               not_null_shared_ptr_t<runtime> runtime,
                std::weak_ptr<dispatcher::dispatcher> weak_dispatcher,
                const std::filesystem::path& socket_file_path,
                const client_options& options,
@@ -102,7 +103,7 @@ public:
             [this](std::exception_ptr error) {
               stop_on_callback_exception(error);
             }),
-        socket_file_path_(socket_file_path), options_(options), verify_peer_(verify_peer) {
+        socket_file_path_(socket_file_path), options_(options), verify_peer_(verify_peer), runtime_(std::move(runtime)) {
     dispatcher_client_constructor_exception_guard_.initialize();
   }
 
@@ -652,7 +653,9 @@ private:
   std::function<bool(const peer_credentials&)> verify_peer_;
 
   notification_scope notification_scope_{*this};
-  asio::io_context& io_ctx_{runtime::get_io_context()};
+  // Release after I/O-dependent members, on the state destructor's caller thread.
+  const not_null_shared_ptr_t<runtime> runtime_;
+  asio::io_context& io_ctx_{runtime_->io_context_};
   const not_null_shared_ptr_t<async_operations> operations_{std::make_shared<async_operations>()};
   // Serializes submissions through I/O queue insertion.
   std::mutex submission_mutex_;
@@ -704,6 +707,7 @@ public:
   // Startup is asynchronous; observe session_started for readiness.
   // Verifier exceptions reject the peer.
   // Report an unavailable dispatcher, invalid options, or an empty verifier without throwing.
+  // Return runtime_shutting_down once the process-wide static runtime owner exits.
   // Standard C++ allocation failures may still throw.
   [[nodiscard]] static std::expected<std::unique_ptr<client>, make_error> make(make_parameters parameters) {
     if (!parameters.options.validate()) {
@@ -718,7 +722,11 @@ public:
     if (!dispatcher) {
       return std::unexpected(make_error::dispatcher_unavailable);
     }
-    auto result = std::unique_ptr<client>(new client(dispatcher, parameters.socket_file_path, parameters.options, std::move(parameters.handlers), std::move(parameters.verify_peer)));
+    auto runtime = impl::runtime::get_shared_instance();
+    if (!runtime) {
+      return std::unexpected(make_error::runtime_shutting_down);
+    }
+    auto result = std::unique_ptr<client>(new client(std::move(runtime), dispatcher, parameters.socket_file_path, parameters.options, std::move(parameters.handlers), std::move(parameters.verify_peer)));
     if (!result->state_.attached()) {
       return std::unexpected(make_error::dispatcher_unavailable);
     }
@@ -747,12 +755,13 @@ public:
   [[nodiscard]] dispatcher::time_point when_now() const { return state_.when_now(); }
 
 private:
-  client(std::weak_ptr<dispatcher::dispatcher> weak_dispatcher,
+  client(not_null_shared_ptr_t<impl::runtime> runtime,
+         std::weak_ptr<dispatcher::dispatcher> weak_dispatcher,
          const std::filesystem::path& socket_file_path,
          const client_options& options,
          handlers callbacks,
          std::function<bool(const peer_credentials&)> verify_peer)
-      : state_(impl::validated_arguments{}, std::move(weak_dispatcher), socket_file_path,
+      : state_(impl::validated_arguments{}, std::move(runtime), std::move(weak_dispatcher), socket_file_path,
                options, std::move(verify_peer), std::move(callbacks)) {}
 
 public:

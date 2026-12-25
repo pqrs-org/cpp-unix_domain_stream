@@ -41,6 +41,7 @@ enum class make_error {
   invalid_options,
   empty_peer_verifier,
   dispatcher_unavailable,
+  runtime_shutting_down,
 };
 
 // An accepted operation entered the local submission queue. Requests report

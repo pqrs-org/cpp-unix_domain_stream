@@ -90,13 +90,13 @@ private:
 
               report_submission("server async_send", server_->async_send(peer_id, *buffer));
             },
-            .request_received = [this](auto peer_id, auto request_id, auto&& buffer) {
-              std::cout << "server request_received peer_id:" << peer_id << " request_id:" << request_id << " size:" << buffer->size() << std::endl;
+            .request_received = [this](auto request, auto&& buffer) {
+              std::cout << "server request_received peer_id:" << request.peer() << " request_id:" << request.id() << " size:" << buffer->size() << std::endl;
               output_received_data(*buffer);
 
               auto response = make_buffer("response for ");
               response.insert(std::end(response), std::begin(*buffer), std::end(*buffer));
-              report_submission("server async_respond", server_->async_respond(peer_id, request_id, response));
+              report_submission("server async_respond", server_->async_respond(request, response));
             },
         },
         .verify_peer = [](const auto& credentials) {

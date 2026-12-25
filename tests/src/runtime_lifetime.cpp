@@ -94,7 +94,7 @@ int main(int argc, char** argv) {
     auto result = server::make({.dispatcher = dispatcher, .socket_file_path = argv[2], .handlers = {.bound = [] {
                                                                                                       bound = true;
                                                                                                     },
-                                                                                                    .request_received = [](auto, auto, auto) {
+                                                                                                    .request_received = [](auto, auto) {
                                                                                                       request_received = true;
                                                                                                     }}});
     if (!result) {

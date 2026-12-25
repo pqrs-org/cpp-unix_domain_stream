@@ -524,7 +524,7 @@ int main(int, char** argv) {
             .session_ended = [&](const auto&, const auto&) {
               ++ended;
             },
-            .request_received = [&](auto, auto, const auto&) {
+            .request_received = [&](auto, const auto&) {
               ++received;
             },
         },
@@ -1152,7 +1152,12 @@ int main(int, char** argv) {
   static_assert(std::is_same_v<decltype(pqrs::unix_domain_stream::client::handlers::received),
                                std::function<void(received_payload)>>);
   static_assert(std::is_same_v<decltype(pqrs::unix_domain_stream::server::handlers::request_received),
-                               std::function<void(pqrs::unix_domain_stream::peer_id, pqrs::unix_domain_stream::request_id, received_payload)>>);
+                               std::function<void(pqrs::unix_domain_stream::server::request, received_payload)>>);
+
+  static_assert(!std::is_default_constructible_v<pqrs::unix_domain_stream::server::request>);
+  static_assert(!std::is_constructible_v<pqrs::unix_domain_stream::server::request,
+                                         pqrs::unix_domain_stream::peer_id, pqrs::unix_domain_stream::request_id,
+                                         std::weak_ptr<pqrs::unix_domain_stream::impl::peer>>);
 
   "unix_domain_stream::operation_deadline_ignores_queued_expiration"_test = [] {
     test_expectations expect;
@@ -1495,7 +1500,7 @@ int main(int, char** argv) {
                 .received = [&](auto, auto payload) {
                   record_delivery(payload);
                 },
-                .request_received = [&](auto, auto, auto payload) {
+                .request_received = [&](auto, auto payload) {
                   record_delivery(payload);
                 },
             });
@@ -1632,8 +1637,8 @@ int main(int, char** argv) {
                     responder_closed = true;
                   }
                 },
-                .request_received = [&](auto id, auto request, auto data) {
-                  expect(server->async_respond(id, request, *data) == submission_result::accepted);
+                .request_received = [&](auto request, auto data) {
+                  expect(server->async_respond(request, *data) == submission_result::accepted);
                 },
             });
       });
@@ -1756,11 +1761,11 @@ int main(int, char** argv) {
                     other_id = id;
                   }
                 },
-                .request_received = [&](auto id, auto request, auto data) {
+                .request_received = [&](auto request, auto data) {
                   if (*data == hold) {
                     received.set_value();
                   } else {
-                    expect(server->async_respond(id, request, *data) == submission_result::accepted);
+                    expect(server->async_respond(request, *data) == submission_result::accepted);
                   }
                 },
             });
@@ -2753,7 +2758,7 @@ int main(int, char** argv) {
                     auto id = context.peer.value();
                     server_peer = id;
                   },
-                  .request_received = [&](auto, const auto&, const auto&) {
+                  .request_received = [&](auto, const auto&) {
                     server->async_close_peer(server_peer);
                     received = true;
                   },
@@ -3710,7 +3715,7 @@ int main(int, char** argv) {
               .received = [&](auto, auto&& buffer) {
                 server_received_count += buffer->size();
               },
-              .request_received = [&](auto, auto, auto&&) {
+              .request_received = [&](auto, auto&&) {
                 ++server_request_received_count;
               },
           });
@@ -4304,20 +4309,18 @@ int main(int, char** argv) {
           });
     });
 
-    pqrs::unix_domain_stream::peer_id first_peer_id = 0;
-    pqrs::unix_domain_stream::request_id first_request_id = 0;
+    std::optional<pqrs::unix_domain_stream::server::request> first_request;
     // Delay the response to request 1 until request 2 arrives, to confirm
     // responses are matched by request_id rather than completion order.
     auto server_request_received_subscription = server->connect({
-        .request_received = [&](auto peer_id, auto request_id, auto&& buffer) {
+        .request_received = [&](auto request_id, auto&& buffer) {
           if (buffer->at(0) == 1) {
-            first_peer_id = peer_id;
-            first_request_id = request_id;
+            first_request = request_id;
             return;
           }
 
-          expect(server->async_respond(peer_id, request_id, std::vector<uint8_t>{20}) == submission_result::accepted);
-          expect(server->async_respond(first_peer_id, first_request_id, std::vector<uint8_t>{10}) == submission_result::accepted);
+          expect(server->async_respond(request_id, std::vector<uint8_t>{20}) == submission_result::accepted);
+          expect(server->async_respond(*first_request, std::vector<uint8_t>{10}) == submission_result::accepted);
         },
     });
 
@@ -4411,7 +4414,7 @@ int main(int, char** argv) {
               .bound = [&] {
                 server_bound = true;
               },
-              .request_received = [&](auto, auto, auto&&) {
+              .request_received = [&](auto, auto&&) {
                 ++server_request_received_count;
               },
           });
@@ -4524,7 +4527,7 @@ int main(int, char** argv) {
               .received = [&](auto peer_id, auto&& buffer) {
                 expect(server->async_send(peer_id, *buffer) == submission_result::accepted);
               },
-              .request_received = [&](auto, auto, auto&&) {
+              .request_received = [&](auto, auto&&) {
                 ++server_request_received_count;
               },
           });
@@ -4675,8 +4678,8 @@ int main(int, char** argv) {
                 auto peer = context.peer.value();
                 connected_peer = peer;
               },
-              .request_received = [&](auto peer, auto request, auto data) {
-                expect(server->async_respond(peer, request, *data) == submission_result::accepted);
+              .request_received = [&](auto request, auto data) {
+                expect(server->async_respond(request, *data) == submission_result::accepted);
               },
           });
     });
@@ -4775,7 +4778,7 @@ int main(int, char** argv) {
                   ++old_messages;
                 }
               },
-              .request_received = [&](auto, auto, auto) {
+              .request_received = [&](auto, auto) {
                 ++old_requests;
               },
           });
@@ -4833,6 +4836,122 @@ int main(int, char** argv) {
     server.reset();
 
     dispatcher->terminate();
+  };
+
+  "unix_domain_stream::server_reply_stays_on_request_connection"_test = [] {
+    test_expectations expect;
+    using namespace pqrs::unix_domain_stream;
+    using namespace std::chrono_literals;
+
+    for (bool recreate : {false, true}) {
+      auto clock = std::make_shared<pqrs::dispatcher::hardware_time_source>();
+      auto dispatcher = std::make_shared<pqrs::dispatcher::dispatcher>(clock);
+      std::atomic<peer_id> connected_peer{0};
+      auto other_path = server_socket_file_path.parent_path() / "other-server.sock";
+      prepare_socket_file_path(server_socket_file_path);
+      prepare_socket_file_path(other_path);
+
+      const auto start_server = [&](const auto& path) {
+        auto bound = std::make_shared<std::promise<void>>();
+        auto listening = bound->get_future();
+        auto received = std::make_shared<std::promise<server::request>>();
+        auto request = received->get_future();
+        auto owner = make_transport<server>(dispatcher, path,
+                                            server_options({}, {.socket_path_health_check_interval = 1h}),
+                                            default_verify_peer, {
+                                                                     .bound = [bound] {
+                                                                       bound->set_value();
+                                                                     },
+                                                                     .session_started = [&](const auto& context, const auto&) {
+                                                                       connected_peer = context.peer.value();
+                                                                     },
+                                                                     .request_received = [received](auto request, const auto&) {
+                                                                       received->set_value(request);
+                                                                     },
+                                                                 });
+        expect(listening.wait_for(3s) == std::future_status::ready) << fatal;
+        return std::pair{std::move(owner), std::move(request)};
+      };
+      const auto connect_until = [&](const auto& path, peer_id minimum) {
+        for (peer_id attempt = 0; attempt <= minimum; ++attempt) {
+          connected_peer = 0;
+          auto ready = std::make_shared<std::promise<void>>();
+          auto connected = ready->get_future();
+          auto owner = make_transport<client>(dispatcher, path,
+                                              client_options({}, {.reconnect_interval = 1h}),
+                                              default_client_verify_peer, {
+                                                                              .session_started = [ready](const auto&, const auto&) {
+                                                                                ready->set_value();
+                                                                              },
+                                                                          });
+          expect(connected.wait_for(3s) == std::future_status::ready) << fatal;
+          expect(wait_until([&] {
+            return connected_peer != 0;
+          })) << fatal;
+          if (connected_peer >= minimum) {
+            return owner;
+          }
+        }
+        expect(false) << fatal;
+        return std::unique_ptr<client>{};
+      };
+
+      auto [first_server, first_request] = start_server(server_socket_file_path);
+      // Leave room for the initial internal probe when reproducing this peer ID
+      // on a new server. Further probes are an hour away.
+      auto first_client = connect_until(server_socket_file_path, 4);
+      auto first_result = std::make_shared<std::promise<request_result>>();
+      auto first_completion = first_result->get_future();
+      expect(first_client->async_request({1}, 30s, [first_result](auto result) {
+        first_result->set_value(std::move(result));
+      }) == submission_result::accepted);
+      expect(first_request.wait_for(3s) == std::future_status::ready) << fatal;
+      const auto stale_request = first_request.get();
+      if (recreate) {
+        first_client.reset();
+        first_server.reset();
+      }
+
+      const auto& path = recreate ? server_socket_file_path : other_path;
+      auto [second_server, second_request] = start_server(path);
+      auto second_client = connect_until(path, stale_request.peer());
+      auto second_result = std::make_shared<std::promise<request_result>>();
+      auto second_completion = second_result->get_future();
+      expect(second_client->async_request({2}, 30s, [second_result](auto result) {
+        second_result->set_value(std::move(result));
+      }) == submission_result::accepted);
+      expect(second_request.wait_for(3s) == std::future_status::ready) << fatal;
+      const auto current_request = second_request.get();
+      expect(current_request.peer() == stale_request.peer());
+      expect(current_request.id() == stale_request.id());
+
+      // Numeric peer and request IDs match. The reply target must still reject
+      // another server's live peer, or a peer destroyed with the old server.
+      expect(second_server->async_respond(stale_request, {99}) == submission_result::permanent_failure);
+      expect(second_completion.wait_for(0ms) == std::future_status::timeout);
+      const auto copied_request = current_request;
+      expect(second_server->async_respond(copied_request, {20}) == submission_result::accepted);
+      expect(second_completion.wait_for(3s) == std::future_status::ready) << fatal;
+      const auto result = second_completion.get();
+      expect(static_cast<bool>(result)) << fatal;
+      expect(**result == std::vector<uint8_t>{20});
+
+      if (!recreate) {
+        // Rejection by another server does not invalidate the original target.
+        expect(first_server->async_respond(stale_request, {10}) == submission_result::accepted);
+        expect(first_completion.wait_for(3s) == std::future_status::ready) << fatal;
+        const auto result = first_completion.get();
+        expect(static_cast<bool>(result)) << fatal;
+        expect(**result == std::vector<uint8_t>{10});
+      } else {
+        expect(first_completion.wait_for(0ms) == std::future_status::timeout);
+      }
+      second_client.reset();
+      second_server.reset();
+      first_client.reset();
+      first_server.reset();
+      dispatcher->terminate();
+    }
   };
 
   "unix_domain_stream::client_reply_stays_on_request_connection"_test = [] {
@@ -4968,11 +5087,11 @@ int main(int, char** argv) {
                   auto id = context.peer.value();
                   connected_peer = id;
                 },
-                .request_received = [&](auto id, auto request, auto data) {
+                .request_received = [&](auto request, auto data) {
                   if (*data == std::vector<uint8_t>{1}) {
                     ++late_requests;
                   }
-                  expect(server->async_respond(id, request, *data) == submission_result::accepted);
+                  expect(server->async_respond(request, *data) == submission_result::accepted);
                 },
             });
       });
@@ -5085,8 +5204,8 @@ int main(int, char** argv) {
                   auto id = context.peer.value();
                   peer_id = id;
                 },
-                .request_received = [&](auto id, auto request, auto payload) {
-                  expect(server->async_respond(id, request, *payload) == submission_result::accepted);
+                .request_received = [&](auto request, auto payload) {
+                  expect(server->async_respond(request, *payload) == submission_result::accepted);
                 },
             });
       });
@@ -5194,7 +5313,7 @@ int main(int, char** argv) {
                   auto id = context.peer.value();
                   connected_peer = id;
                 },
-                .request_received = [&](auto, auto, auto) {
+                .request_received = [&](auto, auto) {
                   received.set_value();
                 },
             });
@@ -6965,9 +7084,9 @@ int main(int, char** argv) {
                 connected_peer = id;
                 ++server_connections;
               },
-              .request_received = [&](auto id, auto request, auto data) {
-                expect(server->async_respond(id, request, oversized) == submission_result::permanent_failure);
-                expect(server->async_respond(id, request, *data) == submission_result::accepted);
+              .request_received = [&](auto request, auto data) {
+                expect(server->async_respond(request, oversized) == submission_result::permanent_failure);
+                expect(server->async_respond(request, *data) == submission_result::accepted);
               },
           });
     });
@@ -7058,8 +7177,8 @@ int main(int, char** argv) {
                 .received = [&](auto, auto data) {
                   received.set_value(*data);
                 },
-                .request_received = [&](auto peer, auto request, auto data) {
-                  expect(server->async_respond(peer, request, *data) == submission_result::accepted);
+                .request_received = [&](auto request, auto data) {
+                  expect(server->async_respond(request, *data) == submission_result::accepted);
                 },
             });
       });
@@ -7900,8 +8019,8 @@ int main(int, char** argv) {
                                                                                                           .received = [&](auto, auto) {
                                                                                                             ++deliveries;
                                                                                                           },
-                                                                                                          .request_received = [&](auto peer, auto request, auto data) {
-                                                                                                            expect(listener->async_respond(peer, request, *data) == submission_result::accepted);
+                                                                                                          .request_received = [&](auto request, auto data) {
+                                                                                                            expect(listener->async_respond(request, *data) == submission_result::accepted);
                                                                                                           },
                                                                                                       });
       connection = make_transport<client>(dispatcher, server_socket_file_path, {}, default_client_verify_peer, {
@@ -7983,8 +8102,8 @@ int main(int, char** argv) {
                                                                                                               .received = [&](auto, auto) {
                                                                                                                 if (server_fails) { throw std::runtime_error("callback failed"); }
                                                                                                               },
-                                                                                                              .request_received = [&](auto peer, auto request, auto data) {
-                                                                                                                expect(listener->async_respond(peer, request, *data) == submission_result::accepted);
+                                                                                                              .request_received = [&](auto request, auto data) {
+                                                                                                                expect(listener->async_respond(request, *data) == submission_result::accepted);
                                                                                                               },
                                                                                                           });
           connection = make_transport<client>(dispatcher, server_socket_file_path, {}, default_client_verify_peer, {

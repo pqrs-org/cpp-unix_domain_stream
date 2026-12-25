@@ -38,6 +38,33 @@ namespace pqrs::unix_domain_stream {
 }
 
 namespace impl {
+class server_state;
+}
+
+// A reply target is valid only on the connection that delivered the request.
+// Copies do not keep that connection alive.
+class server_request final {
+public:
+  [[nodiscard]] request_id id() const noexcept {
+    return id_;
+  }
+
+  [[nodiscard]] peer_id peer() const noexcept {
+    return peer_id_;
+  }
+
+private:
+  friend class impl::server_state;
+
+  server_request(peer_id peer_id, request_id id, std::weak_ptr<impl::peer> peer) noexcept
+      : id_(id), peer_id_(peer_id), peer_(std::move(peer)) {}
+
+  request_id id_;
+  peer_id peer_id_;
+  std::weak_ptr<impl::peer> peer_;
+};
+
+namespace impl {
 
 class server_state final : public dispatcher::dispatcher_client {
 private:
@@ -59,7 +86,7 @@ public:
     std::function<void(const session_context&, const std::error_code&)> session_ended{};
     std::function<void(peer_id, const asio::error_code&)> peer_error_occurred{};
     std::function<void(peer_id, not_null_shared_ptr_t<const std::vector<uint8_t>>)> received{};
-    std::function<void(peer_id, request_id, not_null_shared_ptr_t<const std::vector<uint8_t>>)> request_received{};
+    std::function<void(server_request, not_null_shared_ptr_t<const std::vector<uint8_t>>)> request_received{};
   };
 
   [[nodiscard]] signal_slot::scoped_connection connect(const handlers& callbacks) const {
@@ -121,17 +148,17 @@ public:
         expected_session);
   }
 
-  submission_result async_respond(peer_id id,
-                                  request_id request_id_value,
+  submission_result async_respond(const server_request& request,
                                   const std::vector<uint8_t>& data) {
     const auto result = submit(
-        id, data, protocol::request_body_prefix_size,
-        [request_id_value](server_state&, const auto& peer, const auto& data, session_id) {
+        request.peer(), data, protocol::request_body_prefix_size,
+        [request_id_value = request.id()](server_state&, const auto& peer, const auto& data, session_id) {
           if (peer) {
             peer->send_response(request_id_value, data);
           }
-        });
-    // The peer and request IDs cannot be used after reconnecting.
+        },
+        std::nullopt, &request);
+    // A reply cannot be moved to a replacement connection or another server.
     return result == submission_result::retryable ? submission_result::permanent_failure : result;
   }
 
@@ -260,7 +287,7 @@ private:
   friend class server_test_access;
 
   template <typename Function>
-  submission_result submit(peer_id id, const std::vector<uint8_t>& data, size_t body_prefix_size, Function function, std::optional<session_id> expected_session = std::nullopt) {
+  submission_result submit(peer_id id, const std::vector<uint8_t>& data, size_t body_prefix_size, Function function, std::optional<session_id> expected_session = std::nullopt, const server_request* request = nullptr) {
     if (failed_.load()) {
       return submission_result::permanent_failure;
     }
@@ -275,6 +302,9 @@ private:
     auto target = find_submission_target(id);
     auto peer = target.lock();
     if (!peer || peer->closed_on_executor()) {
+      return submission_result::permanent_failure;
+    }
+    if (request && peer != request->peer_.lock()) {
       return submission_result::permanent_failure;
     }
     if (expected_session && peer->get_session_id() != *expected_session) {
@@ -505,11 +535,10 @@ private:
             }
           });
         },
-        .request_received = [this, id](auto request_id, const auto& delivery) {
-          enqueue_to_dispatcher([this, id, request_id, delivery] {
+        .request_received = [this, id, weak_p](auto request_id, const auto& delivery) {
+          enqueue_to_dispatcher([this, id, request_id, weak_p, delivery] {
             if (has_exposed_peer(id)) {
-              notify(&handlers::request_received, id,
-                     request_id,
+              notify(&handlers::request_received, server_request(id, request_id, weak_p),
                      delivery.data);
             }
           });
@@ -879,6 +908,7 @@ private:
 
 public:
   using handlers = impl::server_state::handlers;
+  using request = server_request;
 
   struct make_parameters final {
     // Keep this dispatcher alive until transport destruction finishes.
@@ -972,13 +1002,11 @@ public:
                              data, expected_session);
   }
 
-  // A rejected reply cannot be retried on a replacement connection.
-  [[nodiscard]] submission_result async_respond(peer_id id,
-                                                request_id request_id_value,
+  // Only the connection that delivered this request can receive the reply.
+  // A request from another server or an ended connection fails permanently.
+  [[nodiscard]] submission_result async_respond(const request& request,
                                                 const std::vector<uint8_t>& data) const {
-    return state_.async_respond(id,
-                                request_id_value,
-                                data);
+    return state_.async_respond(request, data);
   }
 
   // An empty completion handler returns permanent_failure. Rejected

@@ -455,97 +455,98 @@ private:
       return;
     }
 
-    not_null_shared_ptr_t<impl::peer> p(std::make_shared<impl::peer>(weak_dispatcher_,
-                                                                     std::move(*socket),
-                                                                     options_,
-                                                                     pending_receive_count_, operations_));
+    auto p = impl::peer::make({
+        .dispatcher = weak_dispatcher_,
+        .socket = std::move(*socket),
+        .options = options_,
+        .total_pending_receive_count = pending_receive_count_,
+        .operations = operations_,
+        .make_handlers = [&](auto weak_p, auto) {
+          return impl::peer::handlers{
+              .received = [this, weak_p, notification_token](const auto& delivery) {
+                asio::post(io_ctx_,
+                           operations_->track([this, weak_p, delivery, notification_token] {
+                             auto p = weak_p.lock();
+                             if (!p ||
+                                 peer_ != p) {
+                               return;
+                             }
 
-    auto weak_p = make_weak(p);
+                             notification_scope_.enqueue(
+                                 notification_token,
+                                 [this, delivery] {
+                                   notify(&handlers::received, delivery.data);
+                                 });
+                           }));
+              },
+              .request_received = [this, weak_p, notification_token](auto request_id, const auto& delivery) {
+                asio::post(io_ctx_,
+                           operations_->track([this, weak_p, request_id, delivery, notification_token] {
+                             auto p = weak_p.lock();
+                             if (!p ||
+                                 peer_ != p) {
+                               return;
+                             }
 
-    p->set_handlers({
-        .received = [this, weak_p, notification_token](const auto& delivery) {
-          asio::post(io_ctx_,
-                     operations_->track([this, weak_p, delivery, notification_token] {
-                       auto p = weak_p.lock();
-                       if (!p ||
-                           peer_ != p) {
-                         return;
-                       }
+                             notification_scope_.enqueue(
+                                 notification_token,
+                                 [this, request = client_request(request_id, weak_p), delivery] {
+                                   notify(&handlers::request_received, request, delivery.data);
+                                 });
+                           }));
+              },
+              .response_received = [this, weak_p](auto request_id, auto&& buffer) {
+                auto p = weak_p.lock();
+                if (p && peer_ == p) {
+                  request_manager_.complete_response(std::nullopt, request_id, buffer, [&] {
+                    return p->reserve_receive_slot();
+                  });
+                }
+              },
+              .transport_closed = [this, weak_p](const auto& error_code) {
+                if (auto p = weak_p.lock(); p && peer_ == p) {
+                  request_manager_.complete_all(error_code);
+                }
+              },
+              .error_occurred = [this, weak_p, notification_token](auto&& error_code) {
+                asio::post(io_ctx_,
+                           operations_->track([this, weak_p, error_code, notification_token] {
+                             auto p = weak_p.lock();
+                             if (!p ||
+                                 peer_ != p) {
+                               return;
+                             }
 
-                       notification_scope_.enqueue(
-                           notification_token,
-                           [this, delivery] {
-                             notify(&handlers::received, delivery.data);
-                           });
-                     }));
-        },
-        .request_received = [this, weak_p, notification_token](auto request_id, const auto& delivery) {
-          asio::post(io_ctx_,
-                     operations_->track([this, weak_p, request_id, delivery, notification_token] {
-                       auto p = weak_p.lock();
-                       if (!p ||
-                           peer_ != p) {
-                         return;
-                       }
+                             notification_scope_.enqueue(
+                                 notification_token,
+                                 [this, error_code] {
+                                   notify(&handlers::error_occurred, error_code);
+                                 });
+                           }));
+              },
+              .closed = [this, weak_p, notification_token](const auto& error_code) {
+                asio::post(io_ctx_,
+                           operations_->track([this, weak_p, notification_token, error_code] {
+                             auto p = weak_p.lock();
+                             if (!p ||
+                                 peer_ != p) {
+                               return;
+                             }
 
-                       notification_scope_.enqueue(
-                           notification_token,
-                           [this, request = client_request(request_id, weak_p), delivery] {
-                             notify(&handlers::request_received, request, delivery.data);
-                           });
-                     }));
-        },
-        .response_received = [this, weak_p](auto request_id, auto&& buffer) {
-          auto p = weak_p.lock();
-          if (p && peer_ == p) {
-            request_manager_.complete_response(std::nullopt, request_id, buffer, [&] {
-              return p->reserve_receive_slot();
-            });
-          }
-        },
-        .transport_closed = [this, weak_p](const auto& error_code) {
-          if (auto p = weak_p.lock(); p && peer_ == p) {
-            request_manager_.complete_all(error_code);
-          }
-        },
-        .error_occurred = [this, weak_p, notification_token](auto&& error_code) {
-          asio::post(io_ctx_,
-                     operations_->track([this, weak_p, error_code, notification_token] {
-                       auto p = weak_p.lock();
-                       if (!p ||
-                           peer_ != p) {
-                         return;
-                       }
+                             exchange_peer(nullptr);
+                             enqueue_session_ended(p->get_session_id(), error_code);
 
-                       notification_scope_.enqueue(
-                           notification_token,
-                           [this, error_code] {
-                             notify(&handlers::error_occurred, error_code);
-                           });
-                     }));
-        },
-        .closed = [this, weak_p, notification_token](const auto& error_code) {
-          asio::post(io_ctx_,
-                     operations_->track([this, weak_p, notification_token, error_code] {
-                       auto p = weak_p.lock();
-                       if (!p ||
-                           peer_ != p) {
-                         return;
-                       }
-
-                       exchange_peer(nullptr);
-                       enqueue_session_ended(p->get_session_id(), error_code);
-
-                       notification_scope_.enqueue(
-                           notification_token,
-                           [this] {
-                             schedule_reconnect();
-                           });
-                     }));
+                             notification_scope_.enqueue(
+                                 notification_token,
+                                 [this] {
+                                   schedule_reconnect();
+                                 });
+                           }));
+              },
+          };
         },
     });
 
-    p->async_start();
     exchange_peer(p.get());
 
     // Queue readiness before the I/O executor processes any submissions for

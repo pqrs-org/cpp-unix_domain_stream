@@ -84,7 +84,7 @@ public:
 
   template <typename Handler, typename... Args>
   static void emit(peer& p, Handler peer::handlers::* member, const Args&... args) {
-    p.notifications_.emit(member, args...);
+    p.notify(member, args...);
   }
 };
 
@@ -1401,6 +1401,94 @@ int main(int, char** argv) {
     }
   };
 
+  "unix_domain_stream::peer_factory_rolls_back_handler_construction_failure"_test = [] {
+    test_expectations expect;
+    using namespace pqrs::unix_domain_stream;
+    static_assert(!has_public_start<impl::peer>);
+    auto dispatcher = std::make_shared<pqrs::dispatcher::dispatcher>(
+        std::make_shared<pqrs::dispatcher::hardware_time_source>());
+    asio::io_context io_context;
+    asio::local::stream_protocol::socket socket(io_context);
+    asio::local::stream_protocol::socket remote(io_context);
+    asio::local::connect_pair(socket, remote);
+    std::weak_ptr<impl::peer> weak;
+    bool failed = false;
+    try {
+      static_cast<void>(impl::peer::make({
+          .dispatcher = dispatcher,
+          .socket = std::move(socket),
+          .make_handlers = [&](auto peer, auto) -> impl::peer::handlers {
+            weak = peer;
+            throw std::runtime_error("test handler construction failure");
+          },
+      }));
+    } catch (const std::runtime_error&) {
+      failed = true;
+    }
+    expect(failed);
+    expect(weak.expired());
+    std::array<uint8_t, 1> data{};
+    asio::error_code error;
+    expect(remote.read_some(asio::buffer(data), error) == 0_u);
+    expect(error == asio::error::eof);
+    expect(io_context.poll() == 0_u);
+    dispatcher->terminate();
+  };
+
+  "unix_domain_stream::peer_handlers_survive_owner_destruction_during_notification"_test = [] {
+    test_expectations expect;
+    using namespace pqrs::unix_domain_stream;
+    auto dispatcher = std::make_shared<pqrs::dispatcher::dispatcher>(
+        std::make_shared<pqrs::dispatcher::hardware_time_source>());
+    for (bool throws : {false, true}) {
+      asio::io_context io_context;
+      std::shared_ptr<impl::peer> owner;
+      std::weak_ptr<impl::peer> weak;
+      bool called = false;
+      bool handlers_released = false;
+      auto marker = std::shared_ptr<void>(nullptr, [&](void*) {
+        handlers_released = true;
+      });
+      owner = impl::peer::make({
+                                   .dispatcher = dispatcher,
+                                   .socket = asio::local::stream_protocol::socket(io_context),
+                                   .make_handlers = [&](auto peer, auto) {
+                                     weak = peer;
+                                     return impl::peer::handlers{
+                                         .received = [&, marker](const auto&) {
+                                           called = true;
+                                           owner.reset();
+                                           expect(weak.expired());
+                                           expect(!handlers_released);
+                                           if (throws) { throw std::runtime_error("test peer handler failure"); }
+                                         },
+                                     };
+                                   },
+                               })
+                  .get();
+      marker.reset();
+      // Drain closure and all startup/cancellation handlers first, leaving
+      // owner as the peer's final strong reference.
+      owner->async_close();
+      io_context.run();
+      bool caught = false;
+      try {
+        run_on_dispatcher(dispatcher, [&] {
+          pqrs::not_null_shared_ptr_t<const std::vector<uint8_t>> data = std::make_shared<const std::vector<uint8_t>>();
+          const impl::peer::received_payload delivery{data, {}};
+          impl::peer_test_access::emit(*owner, &impl::peer::handlers::received, delivery);
+        });
+      } catch (const std::runtime_error& error) {
+        caught = std::string_view(error.what()) == "test peer handler failure";
+      }
+      expect(called);
+      expect(caught == throws);
+      expect(!owner);
+      expect(handlers_released);
+    }
+    dispatcher->terminate();
+  };
+
   "unix_domain_stream::receive_delivery_reservations_span_peers_and_disconnects"_test = [] {
     test_expectations expect;
     using namespace pqrs::unix_domain_stream;
@@ -1411,7 +1499,12 @@ int main(int, char** argv) {
     pqrs::not_null_shared_ptr_t<std::atomic_size_t> total = std::make_shared<std::atomic_size_t>(0);
 
     auto make_peer = [&] {
-      return std::make_shared<impl::peer>(dispatcher, asio::local::stream_protocol::socket(io_context), options, total);
+      return impl::peer::make({
+          .dispatcher = dispatcher,
+          .socket = asio::local::stream_protocol::socket(io_context),
+          .options = options,
+          .total_pending_receive_count = total,
+      });
     };
 
     std::shared_ptr<const void> held;
@@ -3961,12 +4054,13 @@ int main(int, char** argv) {
       expect(blocker_started_future.wait_for(std::chrono::milliseconds(3000)) == std::future_status::ready);
 
       auto options = make_options();
-      auto peer = std::make_shared<pqrs::unix_domain_stream::impl::peer>(dispatcher,
-                                                                         std::move(peer_socket),
-                                                                         options.client);
+      auto peer = pqrs::unix_domain_stream::impl::peer::make({
+                                                                 .dispatcher = dispatcher,
+                                                                 .socket = std::move(peer_socket),
+                                                                 .options = options.client,
+                                                             })
+                      .get();
       std::weak_ptr<pqrs::unix_domain_stream::impl::peer> weak_peer(peer);
-
-      peer->async_start();
 
       // Wait on the peer io_context until after ready_deadline should have
       // enqueued peer->ready behind the blocked dispatcher job.
@@ -4018,16 +4112,18 @@ int main(int, char** argv) {
     options.client.common_parameters.heartbeat_interval = std::chrono::milliseconds(1000);
     options.client.common_parameters.heartbeat_timeout = std::chrono::milliseconds(1000);
 
-    // A default-constructed socket is already closed. async_start still arms
+    // A default-constructed socket is already closed. The factory still arms
     // the peer timers, so async_close must cancel them even though there is no
     // socket to close.
     asio::local::stream_protocol::socket socket(io_ctx);
-    auto peer = std::make_shared<pqrs::unix_domain_stream::impl::peer>(dispatcher,
-                                                                       std::move(socket),
-                                                                       options.client);
+    auto peer = pqrs::unix_domain_stream::impl::peer::make({
+                                                               .dispatcher = dispatcher,
+                                                               .socket = std::move(socket),
+                                                               .options = options.client,
+                                                           })
+                    .get();
     std::weak_ptr<pqrs::unix_domain_stream::impl::peer> weak_peer(peer);
 
-    peer->async_start();
     peer->async_close();
     peer.reset();
 
@@ -4056,15 +4152,24 @@ int main(int, char** argv) {
     asio::local::connect_pair(socket, remote_socket);
     std::vector<asio::error_code> errors;
     size_t closed_count = 0;
-    auto connection = std::make_shared<peer>(dispatcher, std::move(socket), make_options().client);
-    connection->set_handlers({
-        .error_occurred = [&](const auto& error) {
-          errors.push_back(error);
-        },
-        .closed = [&](const auto&) {
-          ++closed_count;
-        },
-    });
+    std::shared_ptr<peer> connection;
+    connection = peer::make({
+                                .dispatcher = dispatcher,
+                                .socket = std::move(socket),
+                                .options = make_options().client,
+
+                                .make_handlers = [&](auto, auto) {
+                                  return peer::handlers{
+                                      .error_occurred = [&](const auto& error) {
+                                        errors.push_back(error);
+                                      },
+                                      .closed = [&](const auto&) {
+                                        ++closed_count;
+                                      },
+                                  };
+                                },
+                            })
+                     .get();
 
     // Both failure completions may already be queued when the first one closes the socket.
     asio::post(io_context, [&] {
@@ -4106,18 +4211,27 @@ int main(int, char** argv) {
       const auto frame = protocol::make_user_data_frame(std::vector<uint8_t>(1024, 42));
       asio::write(remote, asio::buffer(frame.data(), body_read_pending ? protocol::header_size : frame.size()));
 
-      auto connection = std::make_shared<peer>(dispatcher, std::move(socket), make_options().client);
+      std::shared_ptr<peer> connection;
       size_t close_calls = 0;
-      connection->set_handlers({
-          .transport_closed = [&](const auto&) {
-            ++close_calls;
-            const auto buffers = peer_test_access::inspect_buffers(*connection);
-            expect(buffers.queued_writes == 0_u);
-            expect(buffers.write_in_progress);
-            expect((buffers.read_capacity > 0) == body_read_pending);
-          },
-      });
-      connection->async_start();
+      connection = peer::make({
+                                  .dispatcher = dispatcher,
+                                  .socket = std::move(socket),
+                                  .options = make_options().client,
+
+                                  .make_handlers = [&](auto, auto) {
+                                    return peer::handlers{
+                                        .transport_closed = [&](const auto&) {
+                                          ++close_calls;
+                                          const auto buffers = peer_test_access::inspect_buffers(*connection);
+                                          expect(buffers.queued_writes == 0_u);
+                                          expect(buffers.write_in_progress);
+                                          expect((buffers.read_capacity > 0) == body_read_pending);
+                                        },
+                                    };
+                                  },
+                              })
+                       .get();
+
       asio::post(io_context, [&] {
         connection->send({1});
         connection->send({2});
@@ -4165,20 +4279,28 @@ int main(int, char** argv) {
 
       std::atomic_size_t ready = 0;
       std::atomic_size_t size_errors = 0;
-      auto connection = std::make_shared<peer>(
-          dispatcher, std::move(socket), pqrs::unix_domain_stream::common_options({.max_message_size = 8}));
-      connection->set_handlers({
-          .ready = [&] {
-            ++ready;
-          },
-          .error_occurred = [&](const auto& error) {
-            if (error == asio::error::message_size) {
-              ++size_errors;
-            }
-          },
-      });
+      std::shared_ptr<peer> connection;
+      connection = peer::make({
+                                  .dispatcher = dispatcher,
+                                  .socket = std::move(socket),
+                                  .options = pqrs::unix_domain_stream::common_options({.max_message_size = 8}),
+
+                                  .make_handlers = [&](auto, auto) {
+                                    return peer::handlers{
+                                        .ready = [&] {
+                                          ++ready;
+                                        },
+                                        .error_occurred = [&](const auto& error) {
+                                          if (error == asio::error::message_size) {
+                                            ++size_errors;
+                                          }
+                                        },
+                                    };
+                                  },
+                              })
+                       .get();
       asio::write(remote, asio::buffer(frame));
-      connection->async_start();
+
       io_context.run_for(250ms);
       expect(wait_dispatcher_barrier(dispatcher));
       expect(size_errors.load() == 1_u);
@@ -4215,12 +4337,21 @@ int main(int, char** argv) {
     expect(error == asio::error::would_block || error == asio::error::try_again);
 
     std::atomic_size_t ready = 0;
-    auto connection = std::make_shared<peer>(dispatcher, std::move(socket), make_options().server);
-    connection->set_handlers({.ready = [&] {
-      ++ready;
-    }});
+    std::shared_ptr<peer> connection;
+    connection = peer::make({
+                                .dispatcher = dispatcher,
+                                .socket = std::move(socket),
+                                .options = make_options().server,
+
+                                .make_handlers = [&](auto, auto) {
+                                  return peer::handlers{.ready = [&] {
+                                    ++ready;
+                                  }};
+                                },
+                            })
+                     .get();
     asio::write(remote, asio::buffer(protocol::make_health_check_frame()));
-    connection->async_start();
+
     io_context.run_for(250ms);
     expect(connection->is_open());
     expect(wait_dispatcher_barrier(dispatcher));
@@ -4261,7 +4392,12 @@ int main(int, char** argv) {
     expect(error == asio::error::would_block || error == asio::error::try_again);
 
     common_options options;
-    auto connection = std::make_shared<peer>(dispatcher, std::move(socket), options);
+    auto connection = peer::make({
+                                     .dispatcher = dispatcher,
+                                     .socket = std::move(socket),
+                                     .options = options,
+                                 })
+                          .get();
     asio::post(io_context, [&] {
       connection->send({10});
       connection->send_request(11, {11}, asio_helper::time_point::after(20ms));

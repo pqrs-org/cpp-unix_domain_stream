@@ -2,6 +2,5 @@
   "asio",
   "pqrs_dispatcher",
   "pqrs_gsl",
-  "pqrs_signal_slot",
   "ut"
 ]

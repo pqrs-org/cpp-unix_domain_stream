@@ -38,9 +38,15 @@ namespace pqrs::unix_domain_stream::impl {
 
 class state_test_access final {
 public:
-  template <typename State, typename... Args>
-  static std::unique_ptr<State> make(Args&&... args) {
-    return std::make_unique<State>(validated_arguments{}, not_null_shared_ptr_t<runtime>{runtime::get_shared_instance()}, std::forward<Args>(args)..., typename State::handlers{});
+  template <typename State>
+  static std::unique_ptr<State> make(
+      std::weak_ptr<pqrs::dispatcher::dispatcher> dispatcher,
+      const std::filesystem::path& path,
+      const std::conditional_t<std::is_same_v<State, client_state>, client_options, server_options>& options,
+      std::function<bool(const peer_credentials&)> verifier,
+      typename State::handlers callbacks = {}) {
+    return std::make_unique<State>(validated_arguments{}, not_null_shared_ptr_t<runtime>{runtime::get_shared_instance()},
+                                   dispatcher, path, options, std::move(verifier), std::move(callbacks));
   }
 };
 
@@ -247,23 +253,8 @@ void run_on_dispatcher(const std::shared_ptr<pqrs::dispatcher::dispatcher>& disp
 }
 
 template <typename T>
-std::unique_ptr<T> make_transport(
-    std::weak_ptr<pqrs::dispatcher::dispatcher> dispatcher,
-    const std::filesystem::path& path,
-    const std::conditional_t<std::is_same_v<T, pqrs::unix_domain_stream::client>,
-                             pqrs::unix_domain_stream::client_options,
-                             pqrs::unix_domain_stream::server_options>& options = {},
-    std::function<bool(const pqrs::unix_domain_stream::peer_credentials&)> verify_peer = [](const auto&) {
-      return true;
-    },
-    typename T::handlers callbacks = {}) {
-  auto result = T::make({
-      .dispatcher = std::move(dispatcher),
-      .socket_file_path = path,
-      .options = options,
-      .handlers = std::move(callbacks),
-      .verify_peer = std::move(verify_peer),
-  });
+std::unique_ptr<T> make_transport(typename T::make_parameters parameters) {
+  auto result = T::make(std::move(parameters));
   if (!result) {
     std::abort();
   }
@@ -388,6 +379,11 @@ auto invoke_on_io_context(Function function) {
 }
 
 } // namespace
+
+template <typename T>
+concept has_public_connect = requires(T& value) { value.connect(typename T::handlers{}); };
+static_assert(!has_public_connect<pqrs::unix_domain_stream::client> &&
+              !has_public_connect<pqrs::unix_domain_stream::server>);
 
 template <typename T>
 concept has_public_start = requires(T& value) { value.async_start(); };
@@ -565,47 +561,149 @@ int main(int, char** argv) {
     dispatcher->terminate();
   };
 
-  "unix_domain_stream::connect_handles_owner_destruction_during_copy"_test = [] {
+  "unix_domain_stream::initial_handlers_survive_owner_destruction"_test = [] {
     test_expectations expect;
-    auto time_source = std::make_shared<pqrs::dispatcher::pseudo_time_source>();
-    auto dispatcher = std::make_shared<pqrs::dispatcher::dispatcher>(time_source);
+    using namespace pqrs::unix_domain_stream;
+    using namespace std::chrono_literals;
+    for (bool server_owner : {false, true}) {
+      for (bool throws : {false, true}) {
+        auto clock = std::make_shared<pqrs::dispatcher::hardware_time_source>();
+        auto dispatcher = std::make_shared<pqrs::dispatcher::dispatcher>(clock);
+        prepare_socket_file_path(server_socket_file_path);
+        std::unique_ptr<server> listener;
+        std::unique_ptr<client> connection;
+        std::atomic_bool released{false};
+        std::atomic_size_t failures{0};
+        std::promise<void> delivered;
+        auto ready = delivered.get_future();
+        auto marker = std::shared_ptr<void>(nullptr, [&](void*) {
+          released = true;
+        });
+        run_on_dispatcher(dispatcher, [&] {
+          std::function<void(const session_context&, const peer_credentials&)> on_start = [&, marker](const auto&, const auto&) {
+            expect(dispatcher->dispatcher_thread());
+            if (server_owner) {
+              listener.reset();
+            } else {
+              connection.reset();
+            }
+            expect(!released.load());
+            delivered.set_value();
+            if (throws) { throw std::runtime_error("destroyed owner handler failure"); }
+          };
+          listener = make_transport<server>({
+              .dispatcher = dispatcher,
+              .socket_file_path = server_socket_file_path,
+              .handlers = {
+                  .transport_failed = [&](auto) {
+                    ++failures;
+                  },
+                  .session_started = server_owner ? on_start : nullptr,
+              },
+          });
+          connection = make_transport<client>({
+              .dispatcher = dispatcher,
+              .socket_file_path = server_socket_file_path,
+              .handlers = {
+                  .transport_failed = [&](auto) {
+                    ++failures;
+                  },
+                  .session_started = server_owner ? nullptr : on_start,
+              },
+          });
+          on_start = nullptr;
+          marker.reset();
+        });
+        expect(ready.wait_for(3s) == std::future_status::ready) << fatal;
+        expect(wait_dispatcher_barrier(dispatcher));
+        expect(released.load());
+        expect(failures.load() == 0_u);
+        connection.reset();
+        listener.reset();
+        dispatcher->terminate();
+      }
+    }
+  };
 
-    const auto check_connect = [&](auto owner) {
-      using owner_ptr = decltype(owner);
-      using owner_type = typename owner_ptr::element_type;
-      struct release_on_copy final {
-        owner_ptr& owner;
-        bool& armed;
-
-        release_on_copy(owner_ptr& owner, bool& armed) : owner(owner), armed(armed) {}
-
-        release_on_copy(const release_on_copy& other) : owner(other.owner), armed(other.armed) {
-          if (armed) {
-            owner.reset();
+  "unix_domain_stream::request_completion_can_destroy_owner_before_throwing"_test = [] {
+    test_expectations expect;
+    using namespace pqrs::unix_domain_stream;
+    using namespace std::chrono_literals;
+    for (bool server_owner : {false, true}) {
+      auto clock = std::make_shared<pqrs::dispatcher::hardware_time_source>();
+      auto dispatcher = std::make_shared<pqrs::dispatcher::dispatcher>(clock);
+      prepare_socket_file_path(server_socket_file_path);
+      std::unique_ptr<server> listener;
+      std::unique_ptr<client> connection;
+      std::atomic<peer_id> id{0};
+      std::atomic_bool connected{false}, released{false};
+      std::atomic_size_t failures{0};
+      run_on_dispatcher(dispatcher, [&] {
+        listener = make_transport<server>({
+            .dispatcher = dispatcher,
+            .socket_file_path = server_socket_file_path,
+            .handlers = {
+                .transport_failed = [&](auto) {
+                  ++failures;
+                },
+                .session_started = [&](const auto& context, const auto&) {
+                  id = context.peer.value();
+                },
+                .request_received = [&](auto request, auto data) {
+                  expect(listener->async_respond(request, *data) == submission_result::accepted);
+                },
+            },
+        });
+        connection = make_transport<client>({
+            .dispatcher = dispatcher,
+            .socket_file_path = server_socket_file_path,
+            .handlers = {
+                .transport_failed = [&](auto) {
+                  ++failures;
+                },
+                .session_started = [&](const auto&, const auto&) {
+                  connected = true;
+                },
+                .request_received = [&](auto request, auto data) {
+                  expect(connection->async_respond(request, *data) == submission_result::accepted);
+                },
+            },
+        });
+      });
+      expect(wait_until([&] {
+        return connected && id != 0;
+      })) << fatal;
+      std::promise<void> completed;
+      auto ready = completed.get_future();
+      auto marker = std::shared_ptr<void>(nullptr, [&](void*) {
+        released = true;
+      });
+      run_on_dispatcher(dispatcher, [&] {
+        auto callback = [&, marker](request_result result) {
+          expect(static_cast<bool>(result));
+          if (server_owner) {
+            listener.reset();
+          } else {
+            connection.reset();
           }
-        }
-
-        void operator()(const pqrs::unix_domain_stream::session_context&,
-                        const pqrs::unix_domain_stream::peer_credentials&) const {}
-      };
-
-      expect(!owner->connect({}).connected());
-      bool armed = false;
-      const typename owner_type::handlers callbacks{.session_started = release_on_copy(owner, armed)};
-
-      auto subscription = owner->connect(callbacks);
-      expect(subscription.connected());
-      subscription.reset();
-
-      armed = true;
-      auto disconnected = owner->connect(callbacks);
-      expect(owner == nullptr);
-      expect(!disconnected.connected());
-    };
-
-    check_connect(make_transport<pqrs::unix_domain_stream::client>(dispatcher, server_socket_file_path));
-    check_connect(make_transport<pqrs::unix_domain_stream::server>(dispatcher, server_socket_file_path));
-    dispatcher->terminate();
+          expect(!released.load());
+          completed.set_value();
+          throw std::runtime_error("destroyed owner completion failure");
+        };
+        auto submitted = server_owner
+                             ? listener->async_request(id, {42}, std::move(callback))
+                             : connection->async_request({42}, std::move(callback));
+        expect(submitted == submission_result::accepted);
+        marker.reset();
+      });
+      expect(ready.wait_for(3s) == std::future_status::ready) << fatal;
+      expect(wait_dispatcher_barrier(dispatcher));
+      expect(released.load());
+      expect(failures.load() == 0_u);
+      connection.reset();
+      listener.reset();
+      dispatcher->terminate();
+    }
   };
 
   "unix_domain_stream::server_destruction_after_bind_failed"_test = [] {
@@ -616,19 +714,19 @@ int main(int, char** argv) {
     auto cleanup = std::make_unique<test_dispatcher_client>(dispatcher);
     std::unique_ptr<pqrs::unix_domain_stream::server> server;
     run_on_dispatcher(dispatcher, [&] {
-      server = make_transport<pqrs::unix_domain_stream::server>(dispatcher, std::string(256, 'x'), {},
-                                                                [](const auto&) {
-                                                                  return true;
-                                                                },
-                                                                {
-                                                                    .bind_failed = [&](const auto& error_code) {
-                                                                      expect(error_code == asio::error::name_too_long);
-                                                                      cleanup->enqueue_to_dispatcher([&] {
-                                                                        server.reset();
-                                                                        destroyed.set_value();
-                                                                      });
-                                                                    },
-                                                                });
+      server = make_transport<pqrs::unix_domain_stream::server>({
+          .dispatcher = dispatcher,
+          .socket_file_path = std::string(256, 'x'),
+          .handlers = {
+              .bind_failed = [&](const auto& error_code) {
+                expect(error_code == asio::error::name_too_long);
+                cleanup->enqueue_to_dispatcher([&] {
+                  server.reset();
+                  destroyed.set_value();
+                });
+              },
+          },
+      });
     });
     expect(destroyed.get_future().wait_for(std::chrono::seconds(3)) == std::future_status::ready);
     server.reset();
@@ -647,19 +745,17 @@ int main(int, char** argv) {
     std::unique_ptr<pqrs::unix_domain_stream::server> server;
     std::atomic_bool bind_failed = false;
     run_on_dispatcher(dispatcher, [&] {
-      server = make_transport<pqrs::unix_domain_stream::server>(
-          dispatcher,
-          server_socket_file_path,
-          make_options(),
-          [](const auto&) {
-            return true;
-          },
-          {
+      server = make_transport<pqrs::unix_domain_stream::server>({
+          .dispatcher = dispatcher,
+          .socket_file_path = server_socket_file_path,
+          .options = make_options(),
+          .handlers = {
               .bind_failed = [&](const auto& error_code) {
                 expect(error_code == asio::error::address_in_use);
                 bind_failed.store(true);
               },
-          });
+          },
+      });
     });
 
     expect(wait_until([&] {
@@ -675,61 +771,6 @@ int main(int, char** argv) {
     }
     expect(content == "keep this file");
     std::filesystem::remove(server_socket_file_path);
-    dispatcher->terminate();
-  };
-
-  "unix_domain_stream::grouped_subscription_lifetime"_test = [] {
-    test_expectations expect;
-    auto time_source = std::make_shared<pqrs::dispatcher::hardware_time_source>();
-    auto dispatcher = std::make_shared<pqrs::dispatcher::dispatcher>(time_source);
-    prepare_socket_file_path(server_socket_file_path);
-    std::unique_ptr<pqrs::unix_domain_stream::server> server;
-    std::unique_ptr<pqrs::unix_domain_stream::client> client;
-    std::atomic_size_t canceled_calls = 0;
-    std::promise<void> destroyed;
-    auto cleanup = std::make_unique<test_dispatcher_client>(dispatcher);
-    std::atomic_size_t delivered_before_destruction{0};
-    pqrs::signal_slot::scoped_connection canceled_subscription, client_subscription, subsequent_subscription;
-    run_on_dispatcher(dispatcher, [&] {
-      server = make_transport<pqrs::unix_domain_stream::server>(dispatcher, server_socket_file_path);
-      client = make_transport<pqrs::unix_domain_stream::client>(dispatcher, server_socket_file_path);
-
-      canceled_subscription = server->connect({
-          .bound = [&] {
-            ++canceled_calls;
-          },
-          .session_started = [&](const auto&, const auto&) {
-            ++canceled_calls;
-          },
-      });
-      canceled_subscription.reset();
-
-      client_subscription = client->connect({
-          .session_started = [&](const auto&, const auto&) {
-            expect(dispatcher->dispatcher_thread());
-            cleanup->enqueue_to_dispatcher([&] {
-              client.reset();
-              destroyed.set_value();
-            });
-          },
-      });
-      subsequent_subscription = client->connect({
-          .session_started = [&](const auto&, const auto&) {
-            ++delivered_before_destruction;
-          },
-      });
-    });
-    expect(destroyed.get_future().wait_for(std::chrono::seconds(3)) == std::future_status::ready);
-    expect(canceled_calls.load() == 0_u);
-    expect(delivered_before_destruction.load() == 1_u);
-    expect(!client_subscription.connected());
-    expect(!subsequent_subscription.connected());
-
-    client_subscription.reset();
-    subsequent_subscription.reset();
-    client.reset();
-    server.reset();
-    cleanup.reset();
     dispatcher->terminate();
   };
 
@@ -751,10 +792,20 @@ int main(int, char** argv) {
     // Move into the public constructor; the verifier copy throws after the
     // directly owned state's dispatcher_client base has attached.
     expect(throws<std::runtime_error>([&] {
-      auto client = make_transport<pqrs::unix_domain_stream::client>(dispatcher, "unused.sock", pqrs::unix_domain_stream::client_options{}, throwing_verifier{});
+      auto client = make_transport<pqrs::unix_domain_stream::client>({
+          .dispatcher = dispatcher,
+          .socket_file_path = "unused.sock",
+          .options = pqrs::unix_domain_stream::client_options{},
+          .verify_peer = throwing_verifier{},
+      });
     }));
     expect(throws<std::runtime_error>([&] {
-      auto server = make_transport<pqrs::unix_domain_stream::server>(dispatcher, "unused.sock", pqrs::unix_domain_stream::server_options{}, throwing_verifier{});
+      auto server = make_transport<pqrs::unix_domain_stream::server>({
+          .dispatcher = dispatcher,
+          .socket_file_path = "unused.sock",
+          .options = pqrs::unix_domain_stream::server_options{},
+          .verify_peer = throwing_verifier{},
+      });
     }));
   };
 
@@ -969,40 +1020,34 @@ int main(int, char** argv) {
     std::unique_ptr<pqrs::unix_domain_stream::server> invalid_listener;
     std::unique_ptr<pqrs::unix_domain_stream::client> invalid_connection;
     run_on_dispatcher(dispatcher, [&] {
-      listener = make_transport<pqrs::unix_domain_stream::server>(
-          dispatcher,
-          server_socket_file_path,
-          server_parameters,
-          [](const auto&) {
-            return true;
-          },
-          {.bound = [&] {
+      listener = make_transport<pqrs::unix_domain_stream::server>({
+          .dispatcher = dispatcher,
+          .socket_file_path = server_socket_file_path,
+          .options = server_parameters,
+          .handlers = {.bound = [&] {
             ++bound;
-          }});
+          }},
+      });
     });
     run_on_dispatcher(dispatcher, [&] {
-      invalid_listener = make_transport<pqrs::unix_domain_stream::server>(
-          dispatcher,
-          std::filesystem::path{},
-          server_parameters,
-          [](const auto&) {
-            return true;
-          },
-          {.bind_failed = [&](const auto&) {
+      invalid_listener = make_transport<pqrs::unix_domain_stream::server>({
+          .dispatcher = dispatcher,
+          .socket_file_path = std::filesystem::path{},
+          .options = server_parameters,
+          .handlers = {.bind_failed = [&](const auto&) {
             ++bind_failures;
-          }});
+          }},
+      });
     });
     run_on_dispatcher(dispatcher, [&] {
-      invalid_connection = make_transport<pqrs::unix_domain_stream::client>(
-          dispatcher,
-          std::filesystem::path{},
-          client_parameters,
-          [](const auto&) {
-            return true;
-          },
-          {.connect_failed = [&](const auto&) {
+      invalid_connection = make_transport<pqrs::unix_domain_stream::client>({
+          .dispatcher = dispatcher,
+          .socket_file_path = std::filesystem::path{},
+          .options = client_parameters,
+          .handlers = {.connect_failed = [&](const auto&) {
             ++connect_failures;
-          }});
+          }},
+      });
     });
 
     expect(wait_until([&] {
@@ -1143,8 +1188,14 @@ int main(int, char** argv) {
     test_expectations expect;
     auto time_source = std::make_shared<pqrs::dispatcher::hardware_time_source>();
     auto dispatcher = std::make_shared<pqrs::dispatcher::dispatcher>(time_source);
-    auto client = make_transport<pqrs::unix_domain_stream::client>(dispatcher, server_socket_file_path);
-    auto server = make_transport<pqrs::unix_domain_stream::server>(dispatcher, server_socket_file_path);
+    auto client = make_transport<pqrs::unix_domain_stream::client>({
+        .dispatcher = dispatcher,
+        .socket_file_path = server_socket_file_path,
+    });
+    auto server = make_transport<pqrs::unix_domain_stream::server>({
+        .dispatcher = dispatcher,
+        .socket_file_path = server_socket_file_path,
+    });
 
     expect(client->async_request({}, {}) == pqrs::unix_domain_stream::submission_result::permanent_failure);
     expect(client->async_request({}, std::chrono::seconds(1), {}) == pqrs::unix_domain_stream::submission_result::permanent_failure);
@@ -1264,14 +1315,11 @@ int main(int, char** argv) {
         std::unique_ptr<pqrs::unix_domain_stream::client> target;
         std::unique_ptr<pqrs::unix_domain_stream::client> other;
         run_on_dispatcher(dispatcher, [&] {
-          listener = make_transport<pqrs::unix_domain_stream::server>(
-              dispatcher,
-              server_socket_file_path,
-              server_parameters,
-              [](const auto&) {
-                return true;
-              },
-              {
+          listener = make_transport<pqrs::unix_domain_stream::server>({
+              .dispatcher = dispatcher,
+              .socket_file_path = server_socket_file_path,
+              .options = server_parameters,
+              .handlers = {
                   .session_started = [&](const auto& context, const auto&) {
                     auto id = context.peer.value();
                     if (target_id == 0) {
@@ -1295,17 +1343,15 @@ int main(int, char** argv) {
                       ++received_from_other;
                     }
                   },
-              });
+              },
+          });
         });
         run_on_dispatcher(dispatcher, [&] {
-          target = make_transport<pqrs::unix_domain_stream::client>(
-              dispatcher,
-              server_socket_file_path,
-              client_parameters,
-              [](const auto&) {
-                return true;
-              },
-              {
+          target = make_transport<pqrs::unix_domain_stream::client>({
+              .dispatcher = dispatcher,
+              .socket_file_path = server_socket_file_path,
+              .options = client_parameters,
+              .handlers = {
                   .session_started = [&](const auto&, const auto&) {
                     ++connections;
                   },
@@ -1314,7 +1360,8 @@ int main(int, char** argv) {
                       ++congestion_errors;
                     }
                   },
-              });
+              },
+          });
         });
 
         if (!expect(wait_until([&] {
@@ -1324,18 +1371,15 @@ int main(int, char** argv) {
         }
 
         run_on_dispatcher(dispatcher, [&] {
-          other = make_transport<pqrs::unix_domain_stream::client>(
-              dispatcher,
-              server_socket_file_path,
-              {},
-              [](const auto&) {
-                return true;
-              },
-              {
+          other = make_transport<pqrs::unix_domain_stream::client>({
+              .dispatcher = dispatcher,
+              .socket_file_path = server_socket_file_path,
+              .handlers = {
                   .session_started = [&](const auto&, const auto&) {
                     ++other_connections;
                   },
-              });
+              },
+          });
         });
         if (!expect(wait_until([&] {
               return other_id != 0 && other_connections == 1;
@@ -1574,14 +1618,11 @@ int main(int, char** argv) {
       std::unique_ptr<pqrs::unix_domain_stream::server> server;
       std::unique_ptr<pqrs::unix_domain_stream::client> client;
       run_on_dispatcher(server_dispatcher, [&] {
-        server = make_transport<pqrs::unix_domain_stream::server>(
-            server_dispatcher,
-            server_socket_file_path,
-            server_parameters,
-            [](const auto&) {
-              return true;
-            },
-            {
+        server = make_transport<pqrs::unix_domain_stream::server>({
+            .dispatcher = server_dispatcher,
+            .socket_file_path = server_socket_file_path,
+            .options = server_parameters,
+            .handlers = {
                 .session_started = [&](const auto& context, const auto&) {
                   auto id = context.peer.value();
                   connected_peer = id;
@@ -1600,17 +1641,15 @@ int main(int, char** argv) {
                 .request_received = [&](auto, auto payload) {
                   record_delivery(payload);
                 },
-            });
+            },
+        });
       });
       run_on_dispatcher(client_dispatcher, [&] {
-        client = make_transport<pqrs::unix_domain_stream::client>(
-            client_dispatcher,
-            server_socket_file_path,
-            client_parameters,
-            [](const auto&) {
-              return true;
-            },
-            {
+        client = make_transport<pqrs::unix_domain_stream::client>({
+            .dispatcher = client_dispatcher,
+            .socket_file_path = server_socket_file_path,
+            .options = client_parameters,
+            .handlers = {
                 .session_started = [&](const auto&, const auto&) {
                   connected = true;
                 },
@@ -1626,7 +1665,8 @@ int main(int, char** argv) {
                 .request_received = [&](auto, auto payload) {
                   record_delivery(payload);
                 },
-            });
+            },
+        });
       });
 
       expect(wait_until([&] {
@@ -1717,14 +1757,11 @@ int main(int, char** argv) {
       std::unique_ptr<pqrs::unix_domain_stream::server> server;
       std::unique_ptr<pqrs::unix_domain_stream::client> client;
       run_on_dispatcher(server_dispatcher, [&] {
-        server = make_transport<pqrs::unix_domain_stream::server>(
-            server_dispatcher,
-            server_socket_file_path,
-            server_parameters,
-            [](const auto&) {
-              return true;
-            },
-            {
+        server = make_transport<pqrs::unix_domain_stream::server>({
+            .dispatcher = server_dispatcher,
+            .socket_file_path = server_socket_file_path,
+            .options = server_parameters,
+            .handlers = {
                 .session_started = [&](const auto& context, const auto&) {
                   auto id = context.peer.value();
                   connected_peer = id;
@@ -1737,17 +1774,15 @@ int main(int, char** argv) {
                 .request_received = [&](auto request, auto data) {
                   expect(server->async_respond(request, *data) == submission_result::accepted);
                 },
-            });
+            },
+        });
       });
       run_on_dispatcher(client_dispatcher, [&] {
-        client = make_transport<pqrs::unix_domain_stream::client>(
-            client_dispatcher,
-            server_socket_file_path,
-            client_parameters,
-            [](const auto&) {
-              return true;
-            },
-            {
+        client = make_transport<pqrs::unix_domain_stream::client>({
+            .dispatcher = client_dispatcher,
+            .socket_file_path = server_socket_file_path,
+            .options = client_parameters,
+            .handlers = {
                 .session_started = [&](const auto&, const auto&) {
                   connected = true;
                 },
@@ -1759,7 +1794,8 @@ int main(int, char** argv) {
                 .request_received = [&](auto request, auto data) {
                   expect(client->async_respond(request, *data) == submission_result::accepted);
                 },
-            });
+            },
+        });
       });
 
       expect(wait_until([&] {
@@ -1842,14 +1878,11 @@ int main(int, char** argv) {
       std::unique_ptr<pqrs::unix_domain_stream::client> target;
       std::unique_ptr<pqrs::unix_domain_stream::client> other;
       run_on_dispatcher(dispatcher, [&] {
-        server = make_transport<pqrs::unix_domain_stream::server>(
-            dispatcher,
-            server_socket_file_path,
-            server_options(limits),
-            [](const auto&) {
-              return true;
-            },
-            {
+        server = make_transport<pqrs::unix_domain_stream::server>({
+            .dispatcher = dispatcher,
+            .socket_file_path = server_socket_file_path,
+            .options = server_options(limits),
+            .handlers = {
                 .session_started = [&](const auto& context, const auto&) {
                   auto id = context.peer.value();
                   if (target_id == 0 || other_id != 0) {
@@ -1865,17 +1898,15 @@ int main(int, char** argv) {
                     expect(server->async_respond(request, *data) == submission_result::accepted);
                   }
                 },
-            });
+            },
+        });
       });
       run_on_dispatcher(dispatcher, [&] {
-        target = make_transport<pqrs::unix_domain_stream::client>(
-            dispatcher,
-            server_socket_file_path,
-            client_options(limits),
-            [](const auto&) {
-              return true;
-            },
-            {
+        target = make_transport<pqrs::unix_domain_stream::client>({
+            .dispatcher = dispatcher,
+            .socket_file_path = server_socket_file_path,
+            .options = client_options(limits),
+            .handlers = {
                 .session_started = [&](const auto&, const auto&) {
                   ++target_connections;
                 },
@@ -1886,7 +1917,8 @@ int main(int, char** argv) {
                     expect(target->async_respond(request, *data) == submission_result::accepted);
                   }
                 },
-            });
+            },
+        });
       });
       const auto target_ready = wait_until([&] {
         return target_id != 0 && target_connections == 1;
@@ -1894,18 +1926,16 @@ int main(int, char** argv) {
       expect(target_ready);
       if (target_ready) {
         run_on_dispatcher(dispatcher, [&] {
-          other = make_transport<pqrs::unix_domain_stream::client>(
-              dispatcher,
-              server_socket_file_path,
-              make_options(),
-              [](const auto&) {
-                return true;
-              },
-              {
+          other = make_transport<pqrs::unix_domain_stream::client>({
+              .dispatcher = dispatcher,
+              .socket_file_path = server_socket_file_path,
+              .options = make_options(),
+              .handlers = {
                   .request_received = [&](auto request, auto data) {
                     expect(other->async_respond(request, *data) == submission_result::accepted);
                   },
-              });
+              },
+          });
         });
 
         if (expect(wait_until([&] {
@@ -1969,12 +1999,19 @@ int main(int, char** argv) {
       auto dispatcher = std::make_shared<pqrs::dispatcher::dispatcher>(clock);
       prepare_socket_file_path(server_socket_file_path);
       std::atomic_bool ready{false};
-      auto listener = make_transport<server>(dispatcher, server_socket_file_path);
-      auto connection = make_transport<client>(dispatcher, server_socket_file_path, {}, default_client_verify_peer, {
-                                                                                                                        .session_started = [&](const auto&, const auto&) {
-                                                                                                                          ready = true;
-                                                                                                                        },
-                                                                                                                    });
+      auto listener = make_transport<server>({
+          .dispatcher = dispatcher,
+          .socket_file_path = server_socket_file_path,
+      });
+      auto connection = make_transport<client>({
+          .dispatcher = dispatcher,
+          .socket_file_path = server_socket_file_path,
+          .handlers = {
+              .session_started = [&](const auto&, const auto&) {
+                ready = true;
+              },
+          },
+      });
       expect(wait_until([&] {
         return ready.load();
       })) << fatal;
@@ -2016,16 +2053,28 @@ int main(int, char** argv) {
     auto dispatcher = std::make_shared<pqrs::dispatcher::dispatcher>(clock);
     prepare_socket_file_path(server_socket_file_path);
     std::atomic_size_t ready{0}, received{0};
-    auto listener = make_transport<server>(dispatcher, server_socket_file_path, {}, default_verify_peer, {
-                                                                                                             .received = [&](auto, const auto&) {
-                                                                                                               ++received;
-                                                                                                             },
-                                                                                                         });
+    auto listener = make_transport<server>({
+        .dispatcher = dispatcher,
+        .socket_file_path = server_socket_file_path,
+        .handlers = {
+            .received = [&](auto, const auto&) {
+              ++received;
+            },
+        },
+    });
     const client::handlers callbacks{.session_started = [&](const auto&, const auto&) {
       ++ready;
     }};
-    auto first = make_transport<client>(dispatcher, server_socket_file_path, {}, default_client_verify_peer, callbacks);
-    auto second = make_transport<client>(dispatcher, server_socket_file_path, {}, default_client_verify_peer, callbacks);
+    auto first = make_transport<client>({
+        .dispatcher = dispatcher,
+        .socket_file_path = server_socket_file_path,
+        .handlers = callbacks,
+    });
+    auto second = make_transport<client>({
+        .dispatcher = dispatcher,
+        .socket_file_path = server_socket_file_path,
+        .handlers = callbacks,
+    });
     expect(wait_until([&] {
       return ready == 2;
     })) << fatal;
@@ -2069,18 +2118,16 @@ int main(int, char** argv) {
       std::unique_ptr<pqrs::unix_domain_stream::server> old_server;
       std::promise<void> old_bound;
       run_on_dispatcher(dispatcher, [&] {
-        old_server = make_transport<pqrs::unix_domain_stream::server>(
-            dispatcher,
-            link / "server.sock",
-            options,
-            [](const auto&) {
-              return true;
-            },
-            {
+        old_server = make_transport<pqrs::unix_domain_stream::server>({
+            .dispatcher = dispatcher,
+            .socket_file_path = link / "server.sock",
+            .options = options,
+            .handlers = {
                 .bound = [&] {
                   old_bound.set_value();
                 },
-            });
+            },
+        });
       });
 
       expect(old_bound.get_future().wait_for(std::chrono::seconds(3)) == std::future_status::ready);
@@ -2095,18 +2142,16 @@ int main(int, char** argv) {
         std::filesystem::create_directory_symlink(std::filesystem::absolute(new_path.parent_path()), link);
 
         run_on_dispatcher(dispatcher, [&] {
-          new_server = make_transport<pqrs::unix_domain_stream::server>(
-              dispatcher,
-              link / "server.sock",
-              options,
-              [](const auto&) {
-                return true;
-              },
-              {
+          new_server = make_transport<pqrs::unix_domain_stream::server>({
+              .dispatcher = dispatcher,
+              .socket_file_path = link / "server.sock",
+              .options = options,
+              .handlers = {
                   .bound = [&] {
                     new_bound.set_value();
                   },
-              });
+              },
+          });
         });
 
         expect(new_bound.get_future().wait_for(std::chrono::seconds(3)) == std::future_status::ready);
@@ -2147,18 +2192,16 @@ int main(int, char** argv) {
     std::atomic_bool old_server_bound = false;
     std::unique_ptr<pqrs::unix_domain_stream::server> old_server;
     run_on_dispatcher(dispatcher, [&] {
-      old_server = make_transport<pqrs::unix_domain_stream::server>(
-          dispatcher,
-          server_socket_file_path,
-          make_options(),
-          [](const auto&) {
-            return true;
-          },
-          {
+      old_server = make_transport<pqrs::unix_domain_stream::server>({
+          .dispatcher = dispatcher,
+          .socket_file_path = server_socket_file_path,
+          .options = make_options(),
+          .handlers = {
               .bound = [&old_server_bound] {
                 old_server_bound = true;
               },
-          });
+          },
+      });
     });
 
     expect(wait_until([&old_server_bound] {
@@ -2187,18 +2230,16 @@ int main(int, char** argv) {
 
     std::unique_ptr<pqrs::unix_domain_stream::server> new_server;
     run_on_dispatcher(dispatcher, [&] {
-      new_server = make_transport<pqrs::unix_domain_stream::server>(
-          dispatcher,
-          equivalent_server_socket_file_path,
-          make_options(),
-          [](const auto&) {
-            return true;
-          },
-          {
+      new_server = make_transport<pqrs::unix_domain_stream::server>({
+          .dispatcher = dispatcher,
+          .socket_file_path = equivalent_server_socket_file_path,
+          .options = make_options(),
+          .handlers = {
               .bound = [&new_server_bound] {
                 new_server_bound = true;
               },
-          });
+          },
+      });
     });
 
     // Ensure the new bind is queued before the old server queues its delayed
@@ -2229,18 +2270,16 @@ int main(int, char** argv) {
     std::atomic_bool client_connected = false;
     std::unique_ptr<pqrs::unix_domain_stream::client> client;
     run_on_dispatcher(dispatcher, [&] {
-      client = make_transport<pqrs::unix_domain_stream::client>(
-          dispatcher,
-          equivalent_server_socket_file_path,
-          make_options(),
-          [](const auto&) {
-            return true;
-          },
-          {
+      client = make_transport<pqrs::unix_domain_stream::client>({
+          .dispatcher = dispatcher,
+          .socket_file_path = equivalent_server_socket_file_path,
+          .options = make_options(),
+          .handlers = {
               .session_started = [&client_connected](const auto&, auto&&) {
                 client_connected = true;
               },
-          });
+          },
+      });
     });
 
     expect(wait_until([&client_connected] {
@@ -2322,57 +2361,58 @@ int main(int, char** argv) {
     std::unique_ptr<pqrs::unix_domain_stream::server> server;
     std::atomic_bool bound = false;
     run_on_dispatcher(dispatcher, [&] {
-      server = make_transport<pqrs::unix_domain_stream::server>(
-          dispatcher,
-          server_socket_file_path,
-          make_options(),
-          [](const auto&) {
-            return true;
-          },
-          {
+      server = make_transport<pqrs::unix_domain_stream::server>({
+          .dispatcher = dispatcher,
+          .socket_file_path = server_socket_file_path,
+          .options = make_options(),
+          .handlers = {
               .bound = [&] {
                 bound = true;
               },
-          });
+          },
+      });
     });
 
     expect(wait_until([&] {
       return bound.load();
     }));
-    auto client = pqrs::unix_domain_stream::impl::state_test_access::make<pqrs::unix_domain_stream::impl::client_state>(
-        dispatcher, server_socket_file_path, make_options().client,
-        pqrs::unix_domain_stream::default_client_verify_peer);
     std::atomic_size_t connected = 0;
     std::atomic<pqrs::unix_domain_stream::session_id> started_session{0};
-    auto client_subscription = client->connect({
-        .session_started = [&](const auto& context, const auto&) {
-          started_session = context.session;
-          ++connected;
-        },
-    });
+    std::atomic_size_t ended = 0;
+    std::atomic_size_t stale = 0;
+    pqrs::unix_domain_stream::session_id original_session{0};
+    auto client = pqrs::unix_domain_stream::impl::state_test_access::make<pqrs::unix_domain_stream::impl::client_state>(
+        dispatcher,
+        server_socket_file_path,
+        make_options().client,
+        pqrs::unix_domain_stream::default_client_verify_peer,
+        {
+            .session_started = [&](const auto& context, const auto&) {
+              started_session = context.session;
+              ++connected;
+            },
+            .session_ended = [&](const auto& context, const auto& error) {
+              expect(context.session == original_session);
+              expect(error == asio::error::operation_aborted);
+              ++ended;
+            },
+            .error_occurred = [&](const auto&) {
+              ++stale;
+            },
+            .received = [&](auto) {
+              ++stale;
+            },
+            .request_received = [&](auto, auto) {
+              ++stale;
+            },
+        });
+
     client->start();
     expect(wait_until([&] {
       return connected.load() == 1;
     }));
-    const auto original_session = started_session.load();
-    std::atomic_size_t ended = 0;
-    std::atomic_size_t stale = 0;
-    auto client_received_subscription = client->connect({
-        .session_ended = [&](const auto& context, const auto& error) {
-          expect(context.session == original_session);
-          expect(error == asio::error::operation_aborted);
-          ++ended;
-        },
-        .error_occurred = [&](const auto&) {
-          ++stale;
-        },
-        .received = [&](auto) {
-          ++stale;
-        },
-        .request_received = [&](auto, auto) {
-          ++stale;
-        },
-    });
+    original_session = started_session.load();
+
     std::promise<asio::error_code> completed;
     expect(client->async_request({1}, std::chrono::hours(1), [&](pqrs::unix_domain_stream::request_result completion_result) {
       auto [error_code, ignored_data] = split_request_result(std::move(completion_result));
@@ -2461,46 +2501,38 @@ int main(int, char** argv) {
       std::unique_ptr<pqrs::unix_domain_stream::server> server;
       std::unique_ptr<pqrs::unix_domain_stream::client> client;
       run_on_dispatcher(dispatcher, [&] {
-        server = make_transport<pqrs::unix_domain_stream::server>(
-            dispatcher,
-            path,
-            make_options(),
-            [](const auto&) {
-              return true;
-            },
-            {
+        server = make_transport<pqrs::unix_domain_stream::server>({
+            .dispatcher = dispatcher,
+            .socket_file_path = path,
+            .options = make_options(),
+            .handlers = {
+                .bound = [&] {
+                  ++successes;
+                },
                 .bind_failed = [&](const auto& error_code) {
                   expect(dispatcher->dispatcher_thread());
                   expect(error_code == expected_error);
                   ++bind_failures;
                 },
-            });
+            },
+        });
       });
       run_on_dispatcher(dispatcher, [&] {
-        client = make_transport<pqrs::unix_domain_stream::client>(
-            dispatcher,
-            path,
-            make_options(),
-            [](const auto&) {
-              return true;
-            },
-            {
+        client = make_transport<pqrs::unix_domain_stream::client>({
+            .dispatcher = dispatcher,
+            .socket_file_path = path,
+            .options = make_options(),
+            .handlers = {
+                .session_started = [&](const auto&, const auto&) {
+                  ++successes;
+                },
                 .connect_failed = [&](const auto& error_code) {
                   expect(dispatcher->dispatcher_thread());
                   expect(error_code == expected_error);
                   ++connect_failures;
                 },
-            });
-      });
-      auto server_subscription = server->connect({
-          .bound = [&] {
-            ++successes;
-          },
-      });
-      auto client_subscription = client->connect({
-          .session_started = [&](const auto&, const auto&) {
-            ++successes;
-          },
+            },
+        });
       });
 
       // Retry must remain functional after an invalid endpoint is rejected.
@@ -2527,18 +2559,16 @@ int main(int, char** argv) {
     std::unique_ptr<pqrs::unix_domain_stream::server> server;
     std::atomic_bool bound = false;
     run_on_dispatcher(dispatcher, [&] {
-      server = make_transport<pqrs::unix_domain_stream::server>(
-          dispatcher,
-          server_socket_file_path,
-          make_options(),
-          [](const auto&) {
-            return true;
-          },
-          {
+      server = make_transport<pqrs::unix_domain_stream::server>({
+          .dispatcher = dispatcher,
+          .socket_file_path = server_socket_file_path,
+          .options = make_options(),
+          .handlers = {
               .bound = [&] {
                 bound = true;
               },
-          });
+          },
+      });
     });
 
     expect(wait_until([&] {
@@ -2560,11 +2590,17 @@ int main(int, char** argv) {
     {
       test_dispatcher_client blocker(dispatcher);
       run_on_dispatcher(dispatcher, [&] {
-        client = make_transport<pqrs::unix_domain_stream::client>(
-            dispatcher,
-            server_socket_file_path,
-            make_options(),
-            [&](const auto&) {
+        client = make_transport<pqrs::unix_domain_stream::client>({
+            .dispatcher = dispatcher,
+            .socket_file_path = server_socket_file_path,
+            .options = make_options(),
+            .handlers = {
+                .session_started = [&](const auto&, const auto&) {
+                  expect(dispatcher->dispatcher_thread());
+                  ++connected_count;
+                },
+            },
+            .verify_peer = [&](const auto&) {
               if (std::exchange(first_verification, false)) {
                 blocker.enqueue_to_dispatcher([&] {
                   dispatcher_blocked.set_value();
@@ -2574,12 +2610,7 @@ int main(int, char** argv) {
               }
               return true;
             },
-            {
-                .session_started = [&](const auto&, const auto&) {
-                  expect(dispatcher->dispatcher_thread());
-                  ++connected_count;
-                },
-            });
+        });
       });
 
       dispatcher_blocked.get_future().wait();
@@ -2635,14 +2666,11 @@ int main(int, char** argv) {
     // Echo any server-side user data back to the connected client.
     std::unique_ptr<pqrs::unix_domain_stream::server> server;
     run_on_dispatcher(dispatcher, [&] {
-      server = make_transport<pqrs::unix_domain_stream::server>(
-          dispatcher,
-          server_socket_file_path,
-          options,
-          [](const auto&) {
-            return true;
-          },
-          {
+      server = make_transport<pqrs::unix_domain_stream::server>({
+          .dispatcher = dispatcher,
+          .socket_file_path = server_socket_file_path,
+          .options = options,
+          .handlers = {
               .bound = [&] {
                 server_bound = true;
               },
@@ -2657,7 +2685,8 @@ int main(int, char** argv) {
                 server_received_count += buffer->size();
                 expect(server->async_send(peer_id, *buffer) == submission_result::accepted);
               },
-          });
+          },
+      });
     });
 
     expect(wait_until([&] {
@@ -2666,21 +2695,19 @@ int main(int, char** argv) {
 
     std::unique_ptr<pqrs::unix_domain_stream::client> client;
     run_on_dispatcher(dispatcher, [&] {
-      client = make_transport<pqrs::unix_domain_stream::client>(
-          dispatcher,
-          server_socket_file_path,
-          options,
-          [](const auto&) {
-            return true;
-          },
-          {
+      client = make_transport<pqrs::unix_domain_stream::client>({
+          .dispatcher = dispatcher,
+          .socket_file_path = server_socket_file_path,
+          .options = options,
+          .handlers = {
               .session_started = [&](const auto&, auto&&) {
                 client_connected = true;
               },
               .received = [&](auto&& buffer) {
                 client_received_count += buffer->size();
               },
-          });
+          },
+      });
     });
 
     expect(wait_until([&] {
@@ -2718,12 +2745,6 @@ int main(int, char** argv) {
       prepare_socket_file_path(server_socket_file_path);
 
       {
-        auto server = pqrs::unix_domain_stream::impl::state_test_access::make<pqrs::unix_domain_stream::impl::server_state>(
-            server_receives ? receiver_dispatcher : sender_dispatcher,
-            server_socket_file_path, make_options().server, pqrs::unix_domain_stream::default_verify_peer);
-        auto client = pqrs::unix_domain_stream::impl::state_test_access::make<pqrs::unix_domain_stream::impl::client_state>(
-            server_receives ? sender_dispatcher : receiver_dispatcher,
-            server_socket_file_path, make_options().client, pqrs::unix_domain_stream::default_client_verify_peer);
         std::atomic_bool bound{false}, client_ready{false}, ended{false};
         std::atomic<pqrs::unix_domain_stream::peer_id> server_peer{0};
         std::atomic<pqrs::unix_domain_stream::session_id> server_session{0};
@@ -2734,37 +2755,47 @@ int main(int, char** argv) {
           ended = true;
         };
 
-        auto server_subscription = server->connect({
-            .bound = [&] {
-              bound = true;
-            },
-            .session_started = [&](const auto& context, const auto&) {
-              auto id = context.peer.value();
-              server_session = context.session;
-              server_peer = id;
-            },
-            .session_ended = [&](const auto&, const auto&) {
-              if (server_receives) {
-                record_end();
-              }
-            },
-            .received = [&](auto, const auto&) {
-              data_received = true;
-            },
-        });
-        auto client_subscription = client->connect({
-            .session_started = [&](const auto&, const auto&) {
-              client_ready = true;
-            },
-            .session_ended = [&](const auto&, const auto&) {
-              if (!server_receives) {
-                record_end();
-              }
-            },
-            .received = [&](const auto&) {
-              data_received = true;
-            },
-        });
+        auto server = pqrs::unix_domain_stream::impl::state_test_access::make<pqrs::unix_domain_stream::impl::server_state>(
+            server_receives ? receiver_dispatcher : sender_dispatcher,
+            server_socket_file_path,
+            make_options().server,
+            pqrs::unix_domain_stream::default_verify_peer,
+            {
+                .bound = [&] {
+                  bound = true;
+                },
+                .session_started = [&](const auto& context, const auto&) {
+                  auto id = context.peer.value();
+                  server_session = context.session;
+                  server_peer = id;
+                },
+                .session_ended = [&](const auto&, const auto&) {
+                  if (server_receives) {
+                    record_end();
+                  }
+                },
+                .received = [&](auto, const auto&) {
+                  data_received = true;
+                },
+            });
+        auto client = pqrs::unix_domain_stream::impl::state_test_access::make<pqrs::unix_domain_stream::impl::client_state>(
+            server_receives ? sender_dispatcher : receiver_dispatcher,
+            server_socket_file_path,
+            make_options().client,
+            pqrs::unix_domain_stream::default_client_verify_peer,
+            {
+                .session_started = [&](const auto&, const auto&) {
+                  client_ready = true;
+                },
+                .session_ended = [&](const auto&, const auto&) {
+                  if (!server_receives) {
+                    record_end();
+                  }
+                },
+                .received = [&](const auto&) {
+                  data_received = true;
+                },
+            });
         server->start();
         expect(wait_until([&] {
           return bound.load();
@@ -2845,12 +2876,11 @@ int main(int, char** argv) {
 
         std::unique_ptr<pqrs::unix_domain_stream::server> server;
         run_on_dispatcher(server_dispatcher, [&] {
-          server = make_transport<pqrs::unix_domain_stream::server>(
-              server_dispatcher,
-              server_socket_file_path,
-              make_options().server,
-              default_verify_peer,
-              {
+          server = make_transport<pqrs::unix_domain_stream::server>({
+              .dispatcher = server_dispatcher,
+              .socket_file_path = server_socket_file_path,
+              .options = make_options().server,
+              .handlers = {
                   .bound = [&] {
                     bound = true;
                   },
@@ -2863,17 +2893,26 @@ int main(int, char** argv) {
                     server->async_close_peer(server_peer, server_session);
                     received = true;
                   },
-              });
+              },
+          });
         });
         client_options options({}, {.reconnect_interval = std::chrono::hours(1)});
         std::unique_ptr<client> client;
 
         run_on_dispatcher(client_dispatcher, [&] {
-          client = make_transport<pqrs::unix_domain_stream::client>(
-              client_dispatcher,
-              server_socket_file_path,
-              options,
-              [&](const auto&) {
+          client = make_transport<pqrs::unix_domain_stream::client>({
+              .dispatcher = client_dispatcher,
+              .socket_file_path = server_socket_file_path,
+              .options = options,
+              .handlers = {
+                  .session_started = [&](const auto& context, const auto&) {
+                    started_session = context.session;
+                  },
+                  .session_ended = [&](const auto& context, const auto&) {
+                    ended_session = context.session;
+                  },
+              },
+              .verify_peer = [&](const auto&) {
                 barrier.enqueue_to_dispatcher([&] {
                   paused.set_value();
                   released.wait();
@@ -2885,14 +2924,7 @@ int main(int, char** argv) {
                 }
                 return true;
               },
-              {
-                  .session_started = [&](const auto& context, const auto&) {
-                    started_session = context.session;
-                  },
-                  .session_ended = [&](const auto& context, const auto&) {
-                    ended_session = context.session;
-                  },
-              });
+          });
         });
 
         expect(wait_until([&] {
@@ -2952,12 +2984,6 @@ int main(int, char** argv) {
 
       {
         using namespace pqrs::unix_domain_stream;
-        auto server = impl::state_test_access::make<impl::server_state>(
-            close_server ? receiver_dispatcher : sender_dispatcher,
-            server_socket_file_path, make_options().server, default_verify_peer);
-        auto client = impl::state_test_access::make<impl::client_state>(
-            close_server ? sender_dispatcher : receiver_dispatcher,
-            server_socket_file_path, make_options().client, default_client_verify_peer);
         std::atomic_bool bound{false}, client_ready{false};
         std::atomic<peer_id> server_peer{0};
         std::promise<std::error_code> ended;
@@ -2965,23 +2991,32 @@ int main(int, char** argv) {
           ended.set_value(error);
         };
 
-        auto server_subscription = server->connect({
-            .bound = [&] {
-              bound = true;
-            },
-            .session_started = [&](const auto& context, const auto&) {
-              auto id = context.peer.value();
-              server_peer = id;
-            },
-            .session_ended = close_server ? record_end : nullptr,
-        });
-        auto client_subscription = client->connect({
-            .session_started = [&](const auto&, const auto&) {
-              client_ready = true;
-            },
-            .session_ended = close_server ? nullptr : record_end,
-        });
-
+        auto server = impl::state_test_access::make<impl::server_state>(
+            close_server ? receiver_dispatcher : sender_dispatcher,
+            server_socket_file_path,
+            make_options().server,
+            default_verify_peer,
+            {
+                .bound = [&] {
+                  bound = true;
+                },
+                .session_started = [&](const auto& context, const auto&) {
+                  auto id = context.peer.value();
+                  server_peer = id;
+                },
+                .session_ended = close_server ? record_end : nullptr,
+            });
+        auto client = impl::state_test_access::make<impl::client_state>(
+            close_server ? sender_dispatcher : receiver_dispatcher,
+            server_socket_file_path,
+            make_options().client,
+            default_client_verify_peer,
+            {
+                .session_started = [&](const auto&, const auto&) {
+                  client_ready = true;
+                },
+                .session_ended = close_server ? nullptr : record_end,
+            });
         server->start();
         expect(wait_until([&] {
           return bound.load();
@@ -3058,14 +3093,11 @@ int main(int, char** argv) {
 
     std::unique_ptr<pqrs::unix_domain_stream::server> server;
     run_on_dispatcher(dispatcher, [&] {
-      server = make_transport<pqrs::unix_domain_stream::server>(
-          dispatcher,
-          server_socket_file_path,
-          options,
-          [](const auto&) {
-            return true;
-          },
-          {
+      server = make_transport<pqrs::unix_domain_stream::server>({
+          .dispatcher = dispatcher,
+          .socket_file_path = server_socket_file_path,
+          .options = options,
+          .handlers = {
               .bound = [&] {
                 server_bound = true;
               },
@@ -3078,7 +3110,8 @@ int main(int, char** argv) {
               .peer_error_occurred = [&](auto, auto&&) {
                 peer_error_occurred = true;
               },
-          });
+          },
+      });
     });
 
     expect(wait_until([&] {
@@ -3087,18 +3120,16 @@ int main(int, char** argv) {
 
     std::unique_ptr<pqrs::unix_domain_stream::client> client;
     run_on_dispatcher(dispatcher, [&] {
-      client = make_transport<pqrs::unix_domain_stream::client>(
-          dispatcher,
-          server_socket_file_path,
-          options,
-          [](const auto&) {
-            return true;
-          },
-          {
+      client = make_transport<pqrs::unix_domain_stream::client>({
+          .dispatcher = dispatcher,
+          .socket_file_path = server_socket_file_path,
+          .options = options,
+          .handlers = {
               .session_started = [&](const auto&, auto&&) {
                 client_connected = true;
               },
-          });
+          },
+      });
     });
 
     expect(wait_until([&] {
@@ -3172,25 +3203,26 @@ int main(int, char** argv) {
             send_count_per_peer_(send_count_per_peer),
             outbound_payload_(std::move(outbound_payload)) {
         run_on_dispatcher(dispatcher.get(), [&] {
-          server_ = make_transport<pqrs::unix_domain_stream::server>(dispatcher.get(), server_socket_file_path, options,
-                                                                     [](const auto&) {
-                                                                       return true;
-                                                                     },
-                                                                     {
+          server_ = make_transport<pqrs::unix_domain_stream::server>({
+              .dispatcher = dispatcher.get(),
+              .socket_file_path = server_socket_file_path,
+              .options = options,
+              .handlers = {
 
-                                                                         .bound = [this] {
-                                                                           server_bound_ = true;
-                                                                         },
-                                                                         .session_started = [this](const auto&, auto&&) {
-                                                                           ++peer_connected_count_;
-                                                                         },
-                                                                         .received = [this](auto peer_id, auto&& buffer) {
-                                                                           for (size_t i = 0; i < send_count_per_peer_; ++i) {
-                                                                             static_cast<void>(server_ptr_->async_send(peer_id, *outbound_payload_));
-                                                                           }
-                                                                           server_received_count_ += buffer->size();
-                                                                         },
-                                                                     });
+                  .bound = [this] {
+                    server_bound_ = true;
+                  },
+                  .session_started = [this](const auto&, auto&&) {
+                    ++peer_connected_count_;
+                  },
+                  .received = [this](auto peer_id, auto&& buffer) {
+                    for (size_t i = 0; i < send_count_per_peer_; ++i) {
+                      static_cast<void>(server_ptr_->async_send(peer_id, *outbound_payload_));
+                    }
+                    server_received_count_ += buffer->size();
+                  },
+              },
+          });
           server_ptr_ = server_.get();
         });
       }
@@ -3321,14 +3353,11 @@ int main(int, char** argv) {
 
     std::unique_ptr<pqrs::unix_domain_stream::server> server;
     run_on_dispatcher(dispatcher, [&] {
-      server = make_transport<pqrs::unix_domain_stream::server>(
-          dispatcher,
-          server_socket_file_path,
-          options,
-          [](const auto&) {
-            return true;
-          },
-          {
+      server = make_transport<pqrs::unix_domain_stream::server>({
+          .dispatcher = dispatcher,
+          .socket_file_path = server_socket_file_path,
+          .options = options,
+          .handlers = {
               .bound = [&] {
                 server_bound = true;
               },
@@ -3340,7 +3369,8 @@ int main(int, char** argv) {
                 server_received_count += buffer->size();
                 expect(server->async_send(peer_id, *buffer) == submission_result::accepted);
               },
-          });
+          },
+      });
     });
 
     expect(wait_until([&] {
@@ -3349,21 +3379,19 @@ int main(int, char** argv) {
 
     std::unique_ptr<pqrs::unix_domain_stream::client> client;
     run_on_dispatcher(dispatcher, [&] {
-      client = make_transport<pqrs::unix_domain_stream::client>(
-          dispatcher,
-          server_socket_file_path,
-          options,
-          [](const auto&) {
-            return true;
-          },
-          {
+      client = make_transport<pqrs::unix_domain_stream::client>({
+          .dispatcher = dispatcher,
+          .socket_file_path = server_socket_file_path,
+          .options = options,
+          .handlers = {
               .session_started = [&](const auto&, auto&&) {
                 client_connected = true;
               },
               .received = [&](auto&& buffer) {
                 client_received_count += buffer->size();
               },
-          });
+          },
+      });
     });
 
     expect(wait_until([&] {
@@ -3422,21 +3450,19 @@ int main(int, char** argv) {
     std::atomic_bool stale_client_connect_failed = false;
     std::unique_ptr<pqrs::unix_domain_stream::client> stale_client;
     run_on_dispatcher(dispatcher, [&] {
-      stale_client = make_transport<pqrs::unix_domain_stream::client>(
-          dispatcher,
-          server_socket_file_path,
-          options,
-          [](const auto&) {
-            return true;
-          },
-          {
+      stale_client = make_transport<pqrs::unix_domain_stream::client>({
+          .dispatcher = dispatcher,
+          .socket_file_path = server_socket_file_path,
+          .options = options,
+          .handlers = {
               .session_started = [&](const auto&, auto&&) {
                 stale_client_connected = true;
               },
               .connect_failed = [&](auto&&) {
                 stale_client_connect_failed = true;
               },
-          });
+          },
+      });
     });
 
     expect(wait_until([&] {
@@ -3450,18 +3476,16 @@ int main(int, char** argv) {
 
     std::unique_ptr<pqrs::unix_domain_stream::server> server;
     run_on_dispatcher(dispatcher, [&] {
-      server = make_transport<pqrs::unix_domain_stream::server>(
-          dispatcher,
-          server_socket_file_path,
-          options,
-          [](const auto&) {
-            return true;
-          },
-          {
+      server = make_transport<pqrs::unix_domain_stream::server>({
+          .dispatcher = dispatcher,
+          .socket_file_path = server_socket_file_path,
+          .options = options,
+          .handlers = {
               .bound = [&] {
                 server_bound = true;
               },
-          });
+          },
+      });
     });
 
     expect(wait_until([&] {
@@ -3471,18 +3495,16 @@ int main(int, char** argv) {
 
     std::unique_ptr<pqrs::unix_domain_stream::client> client;
     run_on_dispatcher(dispatcher, [&] {
-      client = make_transport<pqrs::unix_domain_stream::client>(
-          dispatcher,
-          server_socket_file_path,
-          options,
-          [](const auto&) {
-            return true;
-          },
-          {
+      client = make_transport<pqrs::unix_domain_stream::client>({
+          .dispatcher = dispatcher,
+          .socket_file_path = server_socket_file_path,
+          .options = options,
+          .handlers = {
               .session_started = [&](const auto&, auto&&) {
                 client_connected = true;
               },
-          });
+          },
+      });
     });
 
     expect(wait_until([&] {
@@ -3519,19 +3541,17 @@ int main(int, char** argv) {
     std::atomic_size_t bind_failed_count = 0;
     std::unique_ptr<pqrs::unix_domain_stream::server> server;
     run_on_dispatcher(dispatcher, [&] {
-      server = make_transport<pqrs::unix_domain_stream::server>(
-          dispatcher,
-          missing_parent_socket_file_path,
-          options,
-          [](const auto&) {
-            return true;
-          },
-          {
+      server = make_transport<pqrs::unix_domain_stream::server>({
+          .dispatcher = dispatcher,
+          .socket_file_path = missing_parent_socket_file_path,
+          .options = options,
+          .handlers = {
               .bind_failed = [&](auto&& error_code) {
                 expect(static_cast<bool>(error_code));
                 ++bind_failed_count;
               },
-          });
+          },
+      });
     });
 
     expect(wait_until([&] {
@@ -3574,19 +3594,17 @@ int main(int, char** argv) {
     std::atomic_size_t bind_failed_count = 0;
     std::unique_ptr<pqrs::unix_domain_stream::server> server;
     run_on_dispatcher(dispatcher, [&] {
-      server = make_transport<pqrs::unix_domain_stream::server>(
-          dispatcher,
-          missing_parent_socket_file_path,
-          options,
-          [](const auto&) {
-            return true;
-          },
-          {
+      server = make_transport<pqrs::unix_domain_stream::server>({
+          .dispatcher = dispatcher,
+          .socket_file_path = missing_parent_socket_file_path,
+          .options = options,
+          .handlers = {
               .bind_failed = [&](auto&& error_code) {
                 expect(static_cast<bool>(error_code));
                 ++bind_failed_count;
               },
-          });
+          },
+      });
     });
 
     std::this_thread::sleep_for(std::chrono::milliseconds(250));
@@ -3627,24 +3645,25 @@ int main(int, char** argv) {
     // Capture the dispatcher thread used by verify_peer and peer_connected.
     std::unique_ptr<pqrs::unix_domain_stream::server> server;
     run_on_dispatcher(dispatcher, [&] {
-      server = make_transport<pqrs::unix_domain_stream::server>(
-          dispatcher,
-          server_socket_file_path,
-          options,
-          [&](auto&&) {
-            if (!verify_peer_called.exchange(true)) {
-              verify_peer_thread_id_promise.set_value(std::this_thread::get_id());
-            }
-            return true;
-          },
-          {
+      server = make_transport<pqrs::unix_domain_stream::server>({
+          .dispatcher = dispatcher,
+          .socket_file_path = server_socket_file_path,
+          .options = options,
+          .handlers = {
               .bound = [&] {
                 server_bound = true;
               },
               .session_started = [&](const auto&, auto&&) {
                 peer_connected_thread_id_promise.set_value(std::this_thread::get_id());
               },
-          });
+          },
+          .verify_peer = [&](auto&&) {
+            if (!verify_peer_called.exchange(true)) {
+              verify_peer_thread_id_promise.set_value(std::this_thread::get_id());
+            }
+            return true;
+          },
+      });
     });
 
     expect(wait_until([&] {
@@ -3653,18 +3672,16 @@ int main(int, char** argv) {
 
     std::unique_ptr<pqrs::unix_domain_stream::client> client;
     run_on_dispatcher(dispatcher, [&] {
-      client = make_transport<pqrs::unix_domain_stream::client>(
-          dispatcher,
-          server_socket_file_path,
-          options,
-          [](const auto&) {
-            return true;
-          },
-          {
+      client = make_transport<pqrs::unix_domain_stream::client>({
+          .dispatcher = dispatcher,
+          .socket_file_path = server_socket_file_path,
+          .options = options,
+          .handlers = {
               .session_started = [&](const auto&, auto&&) {
                 client_connected = true;
               },
-          });
+          },
+      });
     });
 
     expect(wait_until([&] {
@@ -3701,35 +3718,37 @@ int main(int, char** argv) {
     std::atomic_bool received = false;
     std::atomic<peer_id> verified_peer = 0;
     auto options = make_options();
-    auto server = impl::state_test_access::make<impl::server_state>(dispatcher, server_socket_file_path, options.server,
-                                                                    [&](const auto&) {
-                                                                      verifier_entered.set_value();
-                                                                      released.wait();
-                                                                      return true;
-                                                                    });
-    auto server_subscription = server->connect({
-        .bound = [&] {
-          bound = true;
+    auto server = impl::state_test_access::make<impl::server_state>(
+        dispatcher,
+        server_socket_file_path,
+        options.server,
+        [&](const auto&) {
+          verifier_entered.set_value();
+          released.wait();
+          return true;
         },
-        .session_started = [&](const auto& context, const auto&) {
-          auto id = context.peer.value();
-          verified_peer = id;
-        },
-    });
+        {
+            .bound = [&] {
+              bound = true;
+            },
+            .session_started = [&](const auto& context, const auto&) {
+              auto id = context.peer.value();
+              verified_peer = id;
+            },
+        });
+
     std::unique_ptr<pqrs::unix_domain_stream::client> client;
     run_on_dispatcher(dispatcher, [&] {
-      client = make_transport<pqrs::unix_domain_stream::client>(
-          dispatcher,
-          server_socket_file_path,
-          options,
-          [](const auto&) {
-            return true;
-          },
-          {
+      client = make_transport<pqrs::unix_domain_stream::client>({
+          .dispatcher = dispatcher,
+          .socket_file_path = server_socket_file_path,
+          .options = options,
+          .handlers = {
               .received = [&](auto data) {
                 received = *data == std::vector<uint8_t>{42};
               },
-          });
+          },
+      });
     });
 
     server->start();
@@ -3798,15 +3817,11 @@ int main(int, char** argv) {
     // platform-specific peer_credentials values.
     std::unique_ptr<pqrs::unix_domain_stream::server> server;
     run_on_dispatcher(dispatcher, [&] {
-      server = make_transport<pqrs::unix_domain_stream::server>(
-          dispatcher,
-          server_socket_file_path,
-          options,
-          [&](auto&&) {
-            auto count = ++verify_peer_count;
-            return count % 2 == 0;
-          },
-          {
+      server = make_transport<pqrs::unix_domain_stream::server>({
+          .dispatcher = dispatcher,
+          .socket_file_path = server_socket_file_path,
+          .options = options,
+          .handlers = {
               .bound = [&] {
                 server_bound = true;
               },
@@ -3819,7 +3834,12 @@ int main(int, char** argv) {
               .request_received = [&](auto, auto&&) {
                 ++server_request_received_count;
               },
-          });
+          },
+          .verify_peer = [&](auto&&) {
+            auto count = ++verify_peer_count;
+            return count % 2 == 0;
+          },
+      });
     });
 
     expect(wait_until([&] {
@@ -3895,18 +3915,16 @@ int main(int, char** argv) {
     // The server accepts connections normally; the client rejects the server peer.
     std::unique_ptr<pqrs::unix_domain_stream::server> server;
     run_on_dispatcher(dispatcher, [&] {
-      server = make_transport<pqrs::unix_domain_stream::server>(
-          dispatcher,
-          server_socket_file_path,
-          options,
-          [](const auto&) {
-            return true;
-          },
-          {
+      server = make_transport<pqrs::unix_domain_stream::server>({
+          .dispatcher = dispatcher,
+          .socket_file_path = server_socket_file_path,
+          .options = options,
+          .handlers = {
               .bound = [&] {
                 server_bound = true;
               },
-          });
+          },
+      });
     });
 
     expect(wait_until([&] {
@@ -3915,21 +3933,22 @@ int main(int, char** argv) {
 
     std::unique_ptr<pqrs::unix_domain_stream::client> client;
     run_on_dispatcher(dispatcher, [&] {
-      client = make_transport<pqrs::unix_domain_stream::client>(
-          dispatcher,
-          server_socket_file_path,
-          options,
-          [](auto&&) {
-            return false;
-          },
-          {
+      client = make_transport<pqrs::unix_domain_stream::client>({
+          .dispatcher = dispatcher,
+          .socket_file_path = server_socket_file_path,
+          .options = options,
+          .handlers = {
               .session_started = [&](const auto&, auto&&) {
                 client_connected = true;
               },
               .peer_verification_failed = [&](auto&&) {
                 ++peer_verification_failed_count;
               },
-          });
+          },
+          .verify_peer = [](auto&&) {
+            return false;
+          },
+      });
     });
 
     // A rejected server peer should notify failure and never publish connected.
@@ -3968,12 +3987,11 @@ int main(int, char** argv) {
       std::unique_ptr<pqrs::unix_domain_stream::server> server;
       std::unique_ptr<pqrs::unix_domain_stream::client> client;
       run_on_dispatcher(dispatcher, [&] {
-        server = make_transport<pqrs::unix_domain_stream::server>(
-            dispatcher,
-            server_socket_file_path,
-            make_options(),
-            server_verifies ? peer_verifier(verifier) : peer_verifier(default_verify_peer),
-            {
+        server = make_transport<pqrs::unix_domain_stream::server>({
+            .dispatcher = dispatcher,
+            .socket_file_path = server_socket_file_path,
+            .options = make_options(),
+            .handlers = {
                 .session_started = [&](const auto&, const auto&) {
                   ++server_connections;
                 },
@@ -3982,22 +4000,25 @@ int main(int, char** argv) {
                     ++messages;
                   }
                 },
-            });
+            },
+            .verify_peer = server_verifies ? peer_verifier(verifier) : peer_verifier(default_verify_peer),
+        });
       });
       run_on_dispatcher(dispatcher, [&] {
-        client = make_transport<pqrs::unix_domain_stream::client>(
-            dispatcher,
-            server_socket_file_path,
-            make_options(),
-            server_verifies ? peer_verifier(default_client_verify_peer) : peer_verifier(verifier),
-            {
+        client = make_transport<pqrs::unix_domain_stream::client>({
+            .dispatcher = dispatcher,
+            .socket_file_path = server_socket_file_path,
+            .options = make_options(),
+            .handlers = {
                 .session_started = [&](const auto&, const auto&) {
                   ++client_connections;
                 },
                 .peer_verification_failed = [&](const auto&) {
                   ++verification_failures;
                 },
-            });
+            },
+            .verify_peer = server_verifies ? peer_verifier(default_client_verify_peer) : peer_verifier(verifier),
+        });
       });
 
       if (expect(wait_until([&] {
@@ -4437,36 +4458,32 @@ int main(int, char** argv) {
     std::atomic_bool server_bound = false;
     std::atomic_bool client_connected = false;
 
+    std::optional<pqrs::unix_domain_stream::server::request> first_request;
     std::unique_ptr<pqrs::unix_domain_stream::server> server;
     run_on_dispatcher(dispatcher, [&] {
-      server = make_transport<pqrs::unix_domain_stream::server>(
-          dispatcher,
-          server_socket_file_path,
-          options,
-          [](const auto&) {
-            return true;
-          },
-          {
+      server = make_transport<pqrs::unix_domain_stream::server>({
+          .dispatcher = dispatcher,
+          .socket_file_path = server_socket_file_path,
+          .options = options,
+          .handlers = {
               .bound = [&] {
                 server_bound = true;
               },
-          });
+              .request_received = [&](auto request_id, auto&& buffer) {
+                if (buffer->at(0) == 1) {
+                  first_request = request_id;
+                  return;
+                }
+
+                expect(server->async_respond(request_id, std::vector<uint8_t>{20}) == submission_result::accepted);
+                expect(server->async_respond(*first_request, std::vector<uint8_t>{10}) == submission_result::accepted);
+              },
+          },
+      });
     });
 
-    std::optional<pqrs::unix_domain_stream::server::request> first_request;
     // Delay the response to request 1 until request 2 arrives, to confirm
     // responses are matched by request_id rather than completion order.
-    auto server_request_received_subscription = server->connect({
-        .request_received = [&](auto request_id, auto&& buffer) {
-          if (buffer->at(0) == 1) {
-            first_request = request_id;
-            return;
-          }
-
-          expect(server->async_respond(request_id, std::vector<uint8_t>{20}) == submission_result::accepted);
-          expect(server->async_respond(*first_request, std::vector<uint8_t>{10}) == submission_result::accepted);
-        },
-    });
 
     expect(wait_until([&] {
       return server_bound.load();
@@ -4474,18 +4491,16 @@ int main(int, char** argv) {
 
     std::unique_ptr<pqrs::unix_domain_stream::client> client;
     run_on_dispatcher(dispatcher, [&] {
-      client = make_transport<pqrs::unix_domain_stream::client>(
-          dispatcher,
-          server_socket_file_path,
-          options,
-          [](const auto&) {
-            return true;
-          },
-          {
+      client = make_transport<pqrs::unix_domain_stream::client>({
+          .dispatcher = dispatcher,
+          .socket_file_path = server_socket_file_path,
+          .options = options,
+          .handlers = {
               .session_started = [&](const auto&, auto&&) {
                 client_connected = true;
               },
-          });
+          },
+      });
     });
 
     expect(wait_until([&] {
@@ -4547,21 +4562,19 @@ int main(int, char** argv) {
     // Accept the request on the server, but intentionally do not respond.
     std::unique_ptr<pqrs::unix_domain_stream::server> server;
     run_on_dispatcher(dispatcher, [&] {
-      server = make_transport<pqrs::unix_domain_stream::server>(
-          dispatcher,
-          server_socket_file_path,
-          options,
-          [](const auto&) {
-            return true;
-          },
-          {
+      server = make_transport<pqrs::unix_domain_stream::server>({
+          .dispatcher = dispatcher,
+          .socket_file_path = server_socket_file_path,
+          .options = options,
+          .handlers = {
               .bound = [&] {
                 server_bound = true;
               },
               .request_received = [&](auto, auto&&) {
                 ++server_request_received_count;
               },
-          });
+          },
+      });
     });
 
     expect(wait_until([&] {
@@ -4570,21 +4583,19 @@ int main(int, char** argv) {
 
     std::unique_ptr<pqrs::unix_domain_stream::client> client;
     run_on_dispatcher(dispatcher, [&] {
-      client = make_transport<pqrs::unix_domain_stream::client>(
-          dispatcher,
-          server_socket_file_path,
-          options,
-          [](const auto&) {
-            return true;
-          },
-          {
+      client = make_transport<pqrs::unix_domain_stream::client>({
+          .dispatcher = dispatcher,
+          .socket_file_path = server_socket_file_path,
+          .options = options,
+          .handlers = {
               .session_started = [&](const auto&, auto&&) {
                 ++client_connected_count;
               },
               .session_ended = [&](const auto&, const auto&) {
                 ++client_closed_count;
               },
-          });
+          },
+      });
     });
 
     expect(wait_until([&] {
@@ -4657,14 +4668,11 @@ int main(int, char** argv) {
     // Accept the request without responding, but echo normal user data.
     std::unique_ptr<pqrs::unix_domain_stream::server> server;
     run_on_dispatcher(dispatcher, [&] {
-      server = make_transport<pqrs::unix_domain_stream::server>(
-          dispatcher,
-          server_socket_file_path,
-          options,
-          [](const auto&) {
-            return true;
-          },
-          {
+      server = make_transport<pqrs::unix_domain_stream::server>({
+          .dispatcher = dispatcher,
+          .socket_file_path = server_socket_file_path,
+          .options = options,
+          .handlers = {
               .bound = [&] {
                 server_bound = true;
               },
@@ -4674,7 +4682,8 @@ int main(int, char** argv) {
               .request_received = [&](auto, auto&&) {
                 ++server_request_received_count;
               },
-          });
+          },
+      });
     });
 
     expect(wait_until([&] {
@@ -4683,14 +4692,11 @@ int main(int, char** argv) {
 
     std::unique_ptr<pqrs::unix_domain_stream::client> client;
     run_on_dispatcher(dispatcher, [&] {
-      client = make_transport<pqrs::unix_domain_stream::client>(
-          dispatcher,
-          server_socket_file_path,
-          options,
-          [](const auto&) {
-            return true;
-          },
-          {
+      client = make_transport<pqrs::unix_domain_stream::client>({
+          .dispatcher = dispatcher,
+          .socket_file_path = server_socket_file_path,
+          .options = options,
+          .handlers = {
               .session_started = [&](const auto& context, const auto&) {
                 ready_session = context.session;
                 ++client_connected_count;
@@ -4703,7 +4709,8 @@ int main(int, char** argv) {
               .received = [&](auto&& buffer) {
                 client_received_count += buffer->size();
               },
-          });
+          },
+      });
     });
 
     expect(wait_until([&] {
@@ -4764,9 +4771,11 @@ int main(int, char** argv) {
 
     auto options = make_options();
 
-    auto client = make_transport<pqrs::unix_domain_stream::client>(dispatcher,
-                                                                   server_socket_file_path,
-                                                                   options);
+    auto client = make_transport<pqrs::unix_domain_stream::client>({
+        .dispatcher = dispatcher,
+        .socket_file_path = server_socket_file_path,
+        .options = options,
+    });
 
     expect(client->async_request(std::vector<uint8_t>{1}, [&expect](pqrs::unix_domain_stream::request_result) {
       expect(false) << "a rejected request must not invoke its completion";
@@ -4810,14 +4819,11 @@ int main(int, char** argv) {
     std::unique_ptr<pqrs::unix_domain_stream::server> server;
     std::unique_ptr<pqrs::unix_domain_stream::client> client;
     run_on_dispatcher(dispatcher, [&] {
-      server = make_transport<pqrs::unix_domain_stream::server>(
-          dispatcher,
-          server_socket_file_path,
-          options,
-          [](const auto&) {
-            return true;
-          },
-          {
+      server = make_transport<pqrs::unix_domain_stream::server>({
+          .dispatcher = dispatcher,
+          .socket_file_path = server_socket_file_path,
+          .options = options,
+          .handlers = {
               .session_started = [&](const auto& context, const auto&) {
                 auto peer = context.peer.value();
                 connected_peer = peer;
@@ -4825,24 +4831,23 @@ int main(int, char** argv) {
               .request_received = [&](auto request, auto data) {
                 expect(server->async_respond(request, *data) == submission_result::accepted);
               },
-          });
+          },
+      });
     });
     run_on_dispatcher(dispatcher, [&] {
-      client = make_transport<pqrs::unix_domain_stream::client>(
-          dispatcher,
-          server_socket_file_path,
-          options,
-          [](const auto&) {
-            return true;
-          },
-          {
+      client = make_transport<pqrs::unix_domain_stream::client>({
+          .dispatcher = dispatcher,
+          .socket_file_path = server_socket_file_path,
+          .options = options,
+          .handlers = {
               .session_started = [&](const auto&, const auto&) {
                 client_connected = true;
               },
               .request_received = [&](auto request, auto data) {
                 expect(client->async_respond(request, *data) == submission_result::accepted);
               },
-          });
+          },
+      });
     });
 
     for (bool connected : {false, true}) {
@@ -4907,14 +4912,11 @@ int main(int, char** argv) {
 
     std::unique_ptr<pqrs::unix_domain_stream::server> server;
     run_on_dispatcher(dispatcher, [&] {
-      server = make_transport<pqrs::unix_domain_stream::server>(
-          dispatcher,
-          server_socket_file_path,
-          make_options(),
-          [](const auto&) {
-            return true;
-          },
-          {
+      server = make_transport<pqrs::unix_domain_stream::server>({
+          .dispatcher = dispatcher,
+          .socket_file_path = server_socket_file_path,
+          .options = make_options(),
+          .handlers = {
               .received = [&](auto, auto data) {
                 if (*data == std::vector<uint8_t>{2}) {
                   ++new_messages;
@@ -4925,22 +4927,21 @@ int main(int, char** argv) {
               .request_received = [&](auto, auto) {
                 ++old_requests;
               },
-          });
+          },
+      });
     });
     std::unique_ptr<pqrs::unix_domain_stream::client> client;
     run_on_dispatcher(dispatcher, [&] {
-      client = make_transport<pqrs::unix_domain_stream::client>(
-          dispatcher,
-          server_socket_file_path,
-          make_options(),
-          [](const auto&) {
-            return true;
-          },
-          {
+      client = make_transport<pqrs::unix_domain_stream::client>({
+          .dispatcher = dispatcher,
+          .socket_file_path = server_socket_file_path,
+          .options = make_options(),
+          .handlers = {
               .session_started = [&](const auto&, const auto&) {
                 ++connected;
               },
-          });
+          },
+      });
     });
 
     if (expect(wait_until([&] {
@@ -5003,25 +5004,28 @@ int main(int, char** argv) {
         auto listening = bound->get_future();
         auto received = std::make_shared<std::promise<server::request>>();
         auto request = received->get_future();
-        auto owner = make_transport<server>(dispatcher, path,
-                                            server_options({}, {.socket_path_health_check_interval = 1h}),
-                                            default_verify_peer, {
-                                                                     .bound = [bound] {
-                                                                       bound->set_value();
-                                                                     },
-                                                                     .session_started = [&](const auto& context, const auto&) {
-                                                                       connected_session = context.session;
-                                                                       connected_peer = context.peer.value();
-                                                                     },
-                                                                     .session_ended = [&](const auto& context, const auto&) {
-                                                                       if (context.session == closing_session) {
-                                                                         closed.set_value(context);
-                                                                       }
-                                                                     },
-                                                                     .request_received = [received](auto request, const auto&) {
-                                                                       received->set_value(request);
-                                                                     },
-                                                                 });
+        auto owner = make_transport<server>({
+            .dispatcher = dispatcher,
+            .socket_file_path = path,
+            .options = server_options({}, {.socket_path_health_check_interval = 1h}),
+            .handlers = {
+                .bound = [bound] {
+                  bound->set_value();
+                },
+                .session_started = [&](const auto& context, const auto&) {
+                  connected_session = context.session;
+                  connected_peer = context.peer.value();
+                },
+                .session_ended = [&](const auto& context, const auto&) {
+                  if (context.session == closing_session) {
+                    closed.set_value(context);
+                  }
+                },
+                .request_received = [received](auto request, const auto&) {
+                  received->set_value(request);
+                },
+            },
+        });
         expect(listening.wait_for(3s) == std::future_status::ready) << fatal;
         return std::pair{std::move(owner), std::move(request)};
       };
@@ -5030,13 +5034,16 @@ int main(int, char** argv) {
           connected_peer = 0;
           auto ready = std::make_shared<std::promise<void>>();
           auto connected = ready->get_future();
-          auto owner = make_transport<client>(dispatcher, path,
-                                              client_options({}, {.reconnect_interval = 1h}),
-                                              default_client_verify_peer, {
-                                                                              .session_started = [ready](const auto&, const auto&) {
-                                                                                ready->set_value();
-                                                                              },
-                                                                          });
+          auto owner = make_transport<client>({
+              .dispatcher = dispatcher,
+              .socket_file_path = path,
+              .options = client_options({}, {.reconnect_interval = 1h}),
+              .handlers = {
+                  .session_started = [ready](const auto&, const auto&) {
+                    ready->set_value();
+                  },
+              },
+          });
           expect(connected.wait_for(3s) == std::future_status::ready) << fatal;
           expect(wait_until([&] {
             return connected_peer != 0;
@@ -5137,14 +5144,11 @@ int main(int, char** argv) {
     auto second_completion = second_result.get_future();
     std::unique_ptr<pqrs::unix_domain_stream::client> client;
     run_on_dispatcher(dispatcher, [&] {
-      client = make_transport<pqrs::unix_domain_stream::client>(
-          dispatcher,
-          server_socket_file_path,
-          options,
-          [](const auto&) {
-            return true;
-          },
-          {
+      client = make_transport<pqrs::unix_domain_stream::client>({
+          .dispatcher = dispatcher,
+          .socket_file_path = server_socket_file_path,
+          .options = options,
+          .handlers = {
               .request_received = [&](auto request, auto buffer) {
                 if (buffer->at(0) == 1) {
                   first_request.set_value(request);
@@ -5152,26 +5156,30 @@ int main(int, char** argv) {
                   second_request.set_value(request);
                 }
               },
-          });
+          },
+      });
     });
 
-    auto start_request = [&](auto& server, uint8_t data, auto& result) {
-      return server->connect({
-          .session_started = [server_ptr = server.operator->(), data, result_ptr = &result, &expect](const auto& context, const auto&) {
+    auto request_handlers = [&](auto& server, uint8_t data, auto& result) {
+      return pqrs::unix_domain_stream::server::handlers{
+          .session_started = [server_ptr = &server, data, result_ptr = &result, &expect](const auto& context, const auto&) {
             auto id = context.peer.value();
-            expect(server_ptr->async_request(id, {data}, [result_ptr](pqrs::unix_domain_stream::request_result completion_result) {
+            expect((*server_ptr)->async_request(id, {data}, [result_ptr](pqrs::unix_domain_stream::request_result completion_result) {
               auto [error, response] = split_request_result(std::move(completion_result));
               result_ptr->set_value({error, response});
             }) == submission_result::accepted);
           },
-      });
+      };
     };
 
     std::unique_ptr<pqrs::unix_domain_stream::server> first_server;
-    pqrs::signal_slot::scoped_connection first_subscription;
     run_on_dispatcher(dispatcher, [&] {
-      first_server = make_transport<pqrs::unix_domain_stream::server>(dispatcher, server_socket_file_path, options);
-      first_subscription = start_request(first_server, 1, first_result);
+      first_server = make_transport<pqrs::unix_domain_stream::server>({
+          .dispatcher = dispatcher,
+          .socket_file_path = server_socket_file_path,
+          .options = options,
+          .handlers = request_handlers(first_server, 1, first_result),
+      });
     });
 
     auto first_ready = first_handle.wait_for(std::chrono::seconds(3)) == std::future_status::ready;
@@ -5186,10 +5194,13 @@ int main(int, char** argv) {
     expect(first_completion.wait_for(std::chrono::seconds(0)) != std::future_status::ready);
 
     std::unique_ptr<pqrs::unix_domain_stream::server> second_server;
-    pqrs::signal_slot::scoped_connection second_subscription;
     run_on_dispatcher(dispatcher, [&] {
-      second_server = make_transport<pqrs::unix_domain_stream::server>(dispatcher, server_socket_file_path, options);
-      second_subscription = start_request(second_server, 2, second_result);
+      second_server = make_transport<pqrs::unix_domain_stream::server>({
+          .dispatcher = dispatcher,
+          .socket_file_path = server_socket_file_path,
+          .options = options,
+          .handlers = request_handlers(second_server, 2, second_result),
+      });
     });
 
     auto second_ready = second_handle.wait_for(std::chrono::seconds(3)) == std::future_status::ready;
@@ -5240,14 +5251,11 @@ int main(int, char** argv) {
       std::unique_ptr<pqrs::unix_domain_stream::server> server;
       std::unique_ptr<pqrs::unix_domain_stream::client> client;
       run_on_dispatcher(dispatcher, [&] {
-        server = make_transport<pqrs::unix_domain_stream::server>(
-            dispatcher,
-            server_socket_file_path,
-            options,
-            [](const auto&) {
-              return true;
-            },
-            {
+        server = make_transport<pqrs::unix_domain_stream::server>({
+            .dispatcher = dispatcher,
+            .socket_file_path = server_socket_file_path,
+            .options = options,
+            .handlers = {
                 .session_started = [&](const auto& context, const auto&) {
                   auto id = context.peer.value();
                   connected_peer = id;
@@ -5258,17 +5266,15 @@ int main(int, char** argv) {
                   }
                   expect(server->async_respond(request, *data) == submission_result::accepted);
                 },
-            });
+            },
+        });
       });
       run_on_dispatcher(dispatcher, [&] {
-        client = make_transport<pqrs::unix_domain_stream::client>(
-            dispatcher,
-            server_socket_file_path,
-            options,
-            [](const auto&) {
-              return true;
-            },
-            {
+        client = make_transport<pqrs::unix_domain_stream::client>({
+            .dispatcher = dispatcher,
+            .socket_file_path = server_socket_file_path,
+            .options = options,
+            .handlers = {
                 .session_started = [&](const auto&, const auto&) {
                   ++client_connections;
                 },
@@ -5278,7 +5284,8 @@ int main(int, char** argv) {
                   }
                   expect(client->async_respond(request, *data) == submission_result::accepted);
                 },
-            });
+            },
+        });
       });
 
       if (expect(wait_until([&] {
@@ -5357,14 +5364,11 @@ int main(int, char** argv) {
       auto completion = result.get_future();
       std::unique_ptr<pqrs::unix_domain_stream::server> server;
       run_on_dispatcher(server_dispatcher, [&] {
-        server = make_transport<pqrs::unix_domain_stream::server>(
-            server_dispatcher,
-            server_socket_file_path,
-            options,
-            [](const auto&) {
-              return true;
-            },
-            {
+        server = make_transport<pqrs::unix_domain_stream::server>({
+            .dispatcher = server_dispatcher,
+            .socket_file_path = server_socket_file_path,
+            .options = options,
+            .handlers = {
                 .session_started = [&](const auto& context, const auto&) {
                   auto id = context.peer.value();
                   peer_id = id;
@@ -5372,22 +5376,21 @@ int main(int, char** argv) {
                 .request_received = [&](auto request, auto payload) {
                   expect(server->async_respond(request, *payload) == submission_result::accepted);
                 },
-            });
+            },
+        });
       });
       std::unique_ptr<pqrs::unix_domain_stream::client> client;
       run_on_dispatcher(client_dispatcher, [&] {
-        client = make_transport<pqrs::unix_domain_stream::client>(
-            client_dispatcher,
-            server_socket_file_path,
-            options,
-            [](const auto&) {
-              return true;
-            },
-            {
+        client = make_transport<pqrs::unix_domain_stream::client>({
+            .dispatcher = client_dispatcher,
+            .socket_file_path = server_socket_file_path,
+            .options = options,
+            .handlers = {
                 .request_received = [&](auto request, auto payload) {
                   expect(client->async_respond(request, *payload) == submission_result::accepted);
                 },
-            });
+            },
+        });
       });
 
       auto connected = wait_until([&] {
@@ -5466,14 +5469,11 @@ int main(int, char** argv) {
       auto options = make_options();
       std::unique_ptr<pqrs::unix_domain_stream::server> server;
       run_on_dispatcher(server_dispatcher, [&] {
-        server = make_transport<pqrs::unix_domain_stream::server>(
-            server_dispatcher,
-            server_socket_file_path,
-            options,
-            [](const auto&) {
-              return true;
-            },
-            {
+        server = make_transport<pqrs::unix_domain_stream::server>({
+            .dispatcher = server_dispatcher,
+            .socket_file_path = server_socket_file_path,
+            .options = options,
+            .handlers = {
                 .session_started = [&](const auto& context, const auto&) {
                   auto id = context.peer.value();
                   connected_peer = id;
@@ -5481,22 +5481,21 @@ int main(int, char** argv) {
                 .request_received = [&](auto, auto) {
                   received.set_value();
                 },
-            });
+            },
+        });
       });
       std::unique_ptr<pqrs::unix_domain_stream::client> client;
       run_on_dispatcher(client_dispatcher, [&] {
-        client = make_transport<pqrs::unix_domain_stream::client>(
-            client_dispatcher,
-            server_socket_file_path,
-            options,
-            [](const auto&) {
-              return true;
-            },
-            {
+        client = make_transport<pqrs::unix_domain_stream::client>({
+            .dispatcher = client_dispatcher,
+            .socket_file_path = server_socket_file_path,
+            .options = options,
+            .handlers = {
                 .request_received = [&](auto, auto) {
                   received.set_value();
                 },
-            });
+            },
+        });
       });
 
       if (!expect(wait_until([&] {
@@ -5566,12 +5565,18 @@ int main(int, char** argv) {
                                    .socket_path_health_check_interval = 1h,
                                    .socket_path_health_check_timeout = 500ms,
                                });
-    auto server = impl::state_test_access::make<impl::server_state>(
-        dispatcher, server_socket_file_path, options, default_verify_peer);
     std::atomic_bool bound = false;
-    auto subscription = server->connect({.bound = [&] {
-      bound = true;
-    }});
+    auto server = impl::state_test_access::make<impl::server_state>(
+        dispatcher,
+        server_socket_file_path,
+        options,
+        default_verify_peer,
+        {
+            .bound = [&] {
+              bound = true;
+            },
+        });
+
     server->start();
     auto started = wait_until([&] {
       return bound.load();
@@ -5615,16 +5620,14 @@ int main(int, char** argv) {
     std::unique_ptr<pqrs::unix_domain_stream::server> server;
     std::atomic_bool bound = false;
     run_on_dispatcher(dispatcher, [&] {
-      server = make_transport<pqrs::unix_domain_stream::server>(
-          dispatcher,
-          server_socket_file_path,
-          server_options({}, {.socket_path_health_check_interval = std::chrono::hours(1)}),
-          [](const auto&) {
-            return true;
-          },
-          {.bound = [&] {
+      server = make_transport<pqrs::unix_domain_stream::server>({
+          .dispatcher = dispatcher,
+          .socket_file_path = server_socket_file_path,
+          .options = server_options({}, {.socket_path_health_check_interval = std::chrono::hours(1)}),
+          .handlers = {.bound = [&] {
             bound = true;
-          }});
+          }},
+      });
     });
 
     auto started = wait_until([&] {
@@ -5668,14 +5671,11 @@ int main(int, char** argv) {
     // Start the server and remember the peer id assigned to the client.
     std::unique_ptr<pqrs::unix_domain_stream::server> server;
     run_on_dispatcher(dispatcher, [&] {
-      server = make_transport<pqrs::unix_domain_stream::server>(
-          dispatcher,
-          server_socket_file_path,
-          options,
-          [](const auto&) {
-            return true;
-          },
-          {
+      server = make_transport<pqrs::unix_domain_stream::server>({
+          .dispatcher = dispatcher,
+          .socket_file_path = server_socket_file_path,
+          .options = options,
+          .handlers = {
               .bound = [&] {
                 server_bound = true;
               },
@@ -5683,7 +5683,8 @@ int main(int, char** argv) {
                 auto peer_id = context.peer.value();
                 connected_peer_id = peer_id;
               },
-          });
+          },
+      });
     });
 
     expect(wait_until([&] {
@@ -5695,32 +5696,28 @@ int main(int, char** argv) {
     // Connect one client and make it respond to the two requests out of order.
     std::unique_ptr<pqrs::unix_domain_stream::client> client;
     run_on_dispatcher(dispatcher, [&] {
-      client = make_transport<pqrs::unix_domain_stream::client>(
-          dispatcher,
-          server_socket_file_path,
-          options,
-          [](const auto&) {
-            return true;
-          },
-          {
+      client = make_transport<pqrs::unix_domain_stream::client>({
+          .dispatcher = dispatcher,
+          .socket_file_path = server_socket_file_path,
+          .options = options,
+          .handlers = {
               .session_started = [&](const auto&, auto&&) {
                 client_connected = true;
               },
-          });
+              .request_received = [&](auto request, auto&& buffer) {
+                if (buffer->at(0) == 1) {
+                  first_request = request;
+                  return;
+                }
+
+                expect(client->async_respond(request, std::vector<uint8_t>{20}) == submission_result::accepted);
+                expect(client->async_respond(*first_request, std::vector<uint8_t>{10}) == submission_result::accepted);
+              },
+          },
+      });
     });
     // Delay the response to request 1 until request 2 arrives, to confirm
     // server-side responses are matched by request_id rather than completion order.
-    auto client_request_received_subscription = client->connect({
-        .request_received = [&](auto request, auto&& buffer) {
-          if (buffer->at(0) == 1) {
-            first_request = request;
-            return;
-          }
-
-          expect(client->async_respond(request, std::vector<uint8_t>{20}) == submission_result::accepted);
-          expect(client->async_respond(*first_request, std::vector<uint8_t>{10}) == submission_result::accepted);
-        },
-    });
 
     expect(wait_until([&] {
       return client_connected.load();
@@ -5788,14 +5785,11 @@ int main(int, char** argv) {
     // Start the server and remember the two peer ids assigned to the clients.
     std::unique_ptr<pqrs::unix_domain_stream::server> server;
     run_on_dispatcher(dispatcher, [&] {
-      server = make_transport<pqrs::unix_domain_stream::server>(
-          dispatcher,
-          server_socket_file_path,
-          options,
-          [](const auto&) {
-            return true;
-          },
-          {
+      server = make_transport<pqrs::unix_domain_stream::server>({
+          .dispatcher = dispatcher,
+          .socket_file_path = server_socket_file_path,
+          .options = options,
+          .handlers = {
               .bound = [&] {
                 server_bound = true;
               },
@@ -5808,7 +5802,8 @@ int main(int, char** argv) {
                   other_peer_id = peer_id;
                 }
               },
-          });
+          },
+      });
     });
 
     expect(wait_until([&] {
@@ -5821,14 +5816,11 @@ int main(int, char** argv) {
     // The target client receives the request but intentionally does not respond.
     std::unique_ptr<pqrs::unix_domain_stream::client> target_client;
     run_on_dispatcher(dispatcher, [&] {
-      target_client = make_transport<pqrs::unix_domain_stream::client>(
-          dispatcher,
-          server_socket_file_path,
-          options,
-          [](const auto&) {
-            return true;
-          },
-          {
+      target_client = make_transport<pqrs::unix_domain_stream::client>({
+          .dispatcher = dispatcher,
+          .socket_file_path = server_socket_file_path,
+          .options = options,
+          .handlers = {
               .session_started = [&](const auto&, auto&&) {
                 target_client_connected = true;
               },
@@ -5836,7 +5828,8 @@ int main(int, char** argv) {
                 target_request_id = request.id();
                 ++target_request_received_count;
               },
-          });
+          },
+      });
     });
 
     expect(wait_until([&] {
@@ -5848,12 +5841,16 @@ int main(int, char** argv) {
 
     // The other client will try to complete the target client's request_id.
     auto other_client = pqrs::unix_domain_stream::impl::state_test_access::make<pqrs::unix_domain_stream::impl::client_state>(
-        dispatcher, server_socket_file_path, options.client, pqrs::unix_domain_stream::default_client_verify_peer);
-    auto other_client_subscription = other_client->connect({
-        .session_started = [&](const auto&, auto&&) {
-          other_client_connected = true;
-        },
-    });
+        dispatcher,
+        server_socket_file_path,
+        options.client,
+        pqrs::unix_domain_stream::default_client_verify_peer,
+        {
+            .session_started = [&](const auto&, auto&&) {
+              other_client_connected = true;
+            },
+        });
+
     other_client->start();
     expect(wait_until([&] {
       return other_client_connected.load();
@@ -5923,14 +5920,11 @@ int main(int, char** argv) {
     // Start the server and remember the peer id assigned to the client.
     std::unique_ptr<pqrs::unix_domain_stream::server> server;
     run_on_dispatcher(dispatcher, [&] {
-      server = make_transport<pqrs::unix_domain_stream::server>(
-          dispatcher,
-          server_socket_file_path,
-          options,
-          [](const auto&) {
-            return true;
-          },
-          {
+      server = make_transport<pqrs::unix_domain_stream::server>({
+          .dispatcher = dispatcher,
+          .socket_file_path = server_socket_file_path,
+          .options = options,
+          .handlers = {
               .bound = [&] {
                 server_bound = true;
               },
@@ -5938,7 +5932,8 @@ int main(int, char** argv) {
                 auto peer_id = context.peer.value();
                 connected_peer_id = peer_id;
               },
-          });
+          },
+      });
     });
 
     expect(wait_until([&] {
@@ -5948,14 +5943,11 @@ int main(int, char** argv) {
     // Connect one client so the server has a target peer for async_request.
     std::unique_ptr<pqrs::unix_domain_stream::client> client;
     run_on_dispatcher(dispatcher, [&] {
-      client = make_transport<pqrs::unix_domain_stream::client>(
-          dispatcher,
-          server_socket_file_path,
-          options,
-          [](const auto&) {
-            return true;
-          },
-          {
+      client = make_transport<pqrs::unix_domain_stream::client>({
+          .dispatcher = dispatcher,
+          .socket_file_path = server_socket_file_path,
+          .options = options,
+          .handlers = {
               .session_started = [&](const auto&, auto&&) {
                 client_connected = true;
               },
@@ -5965,7 +5957,8 @@ int main(int, char** argv) {
               .request_received = [&](auto, auto&&) {
                 ++client_request_received_count;
               },
-          });
+          },
+      });
     });
 
     expect(wait_until([&] {
@@ -6038,14 +6031,11 @@ int main(int, char** argv) {
 
     std::unique_ptr<pqrs::unix_domain_stream::server> server;
     run_on_dispatcher(dispatcher, [&] {
-      server = make_transport<pqrs::unix_domain_stream::server>(
-          dispatcher,
-          server_socket_file_path,
-          options,
-          [](const auto&) {
-            return true;
-          },
-          {
+      server = make_transport<pqrs::unix_domain_stream::server>({
+          .dispatcher = dispatcher,
+          .socket_file_path = server_socket_file_path,
+          .options = options,
+          .handlers = {
               .bound = [&] {
                 server_bound = true;
               },
@@ -6060,7 +6050,8 @@ int main(int, char** argv) {
               .received = [&](auto, auto&& buffer) {
                 server_received_count += buffer->size();
               },
-          });
+          },
+      });
     });
 
     expect(wait_until([&] {
@@ -6070,14 +6061,11 @@ int main(int, char** argv) {
     // Accept the request without responding, but keep normal user data usable.
     std::unique_ptr<pqrs::unix_domain_stream::client> client;
     run_on_dispatcher(dispatcher, [&] {
-      client = make_transport<pqrs::unix_domain_stream::client>(
-          dispatcher,
-          server_socket_file_path,
-          options,
-          [](const auto&) {
-            return true;
-          },
-          {
+      client = make_transport<pqrs::unix_domain_stream::client>({
+          .dispatcher = dispatcher,
+          .socket_file_path = server_socket_file_path,
+          .options = options,
+          .handlers = {
               .session_started = [&](const auto&, auto&&) {
                 ++client_connected_count;
               },
@@ -6087,7 +6075,8 @@ int main(int, char** argv) {
               .request_received = [&](auto, auto&&) {
                 ++client_request_received_count;
               },
-          });
+          },
+      });
     });
 
     expect(wait_until([&] {
@@ -6163,14 +6152,11 @@ int main(int, char** argv) {
 
     std::unique_ptr<pqrs::unix_domain_stream::server> server;
     run_on_dispatcher(dispatcher, [&] {
-      server = make_transport<pqrs::unix_domain_stream::server>(
-          dispatcher,
-          server_socket_file_path,
-          options,
-          [](const auto&) {
-            return true;
-          },
-          {
+      server = make_transport<pqrs::unix_domain_stream::server>({
+          .dispatcher = dispatcher,
+          .socket_file_path = server_socket_file_path,
+          .options = options,
+          .handlers = {
               .bound = [&] {
                 server_bound = true;
               },
@@ -6185,7 +6171,8 @@ int main(int, char** argv) {
               .received = [&](auto, auto&& buffer) {
                 server_received_count += buffer->size();
               },
-          });
+          },
+      });
     });
 
     expect(wait_until([&] {
@@ -6195,14 +6182,11 @@ int main(int, char** argv) {
     // Connect the target client and let its request time out without responding.
     std::unique_ptr<pqrs::unix_domain_stream::client> target_client;
     run_on_dispatcher(dispatcher, [&] {
-      target_client = make_transport<pqrs::unix_domain_stream::client>(
-          dispatcher,
-          server_socket_file_path,
-          options,
-          [](const auto&) {
-            return true;
-          },
-          {
+      target_client = make_transport<pqrs::unix_domain_stream::client>({
+          .dispatcher = dispatcher,
+          .socket_file_path = server_socket_file_path,
+          .options = options,
+          .handlers = {
               .session_started = [&](const auto&, auto&&) {
                 target_client_connected = true;
               },
@@ -6212,7 +6196,8 @@ int main(int, char** argv) {
               .request_received = [&](auto, auto&&) {
                 ++target_request_received_count;
               },
-          });
+          },
+      });
     });
 
     expect(wait_until([&] {
@@ -6225,21 +6210,19 @@ int main(int, char** argv) {
     // Connect another client that should not be affected by the target timeout.
     std::unique_ptr<pqrs::unix_domain_stream::client> other_client;
     run_on_dispatcher(dispatcher, [&] {
-      other_client = make_transport<pqrs::unix_domain_stream::client>(
-          dispatcher,
-          server_socket_file_path,
-          options,
-          [](const auto&) {
-            return true;
-          },
-          {
+      other_client = make_transport<pqrs::unix_domain_stream::client>({
+          .dispatcher = dispatcher,
+          .socket_file_path = server_socket_file_path,
+          .options = options,
+          .handlers = {
               .session_started = [&](const auto&, auto&&) {
                 other_client_connected = true;
               },
               .session_ended = [&](const auto&, const auto&) {
                 ++other_client_closed_count;
               },
-          });
+          },
+      });
     });
 
     expect(wait_until([&] {
@@ -6304,14 +6287,11 @@ int main(int, char** argv) {
     // Start the server and remember the peer id assigned to the client.
     std::unique_ptr<pqrs::unix_domain_stream::server> server;
     run_on_dispatcher(dispatcher, [&] {
-      server = make_transport<pqrs::unix_domain_stream::server>(
-          dispatcher,
-          server_socket_file_path,
-          options,
-          [](const auto&) {
-            return true;
-          },
-          {
+      server = make_transport<pqrs::unix_domain_stream::server>({
+          .dispatcher = dispatcher,
+          .socket_file_path = server_socket_file_path,
+          .options = options,
+          .handlers = {
               .bound = [&] {
                 server_bound = true;
               },
@@ -6319,7 +6299,8 @@ int main(int, char** argv) {
                 auto peer_id = context.peer.value();
                 connected_peer_id = peer_id;
               },
-          });
+          },
+      });
     });
 
     expect(wait_until([&] {
@@ -6329,21 +6310,19 @@ int main(int, char** argv) {
     // Connect one client that receives requests without responding to them.
     std::unique_ptr<pqrs::unix_domain_stream::client> client;
     run_on_dispatcher(dispatcher, [&] {
-      client = make_transport<pqrs::unix_domain_stream::client>(
-          dispatcher,
-          server_socket_file_path,
-          options,
-          [](const auto&) {
-            return true;
-          },
-          {
+      client = make_transport<pqrs::unix_domain_stream::client>({
+          .dispatcher = dispatcher,
+          .socket_file_path = server_socket_file_path,
+          .options = options,
+          .handlers = {
               .session_started = [&](const auto&, auto&&) {
                 client_connected = true;
               },
               .request_received = [&](auto, auto&&) {
                 ++client_request_received_count;
               },
-          });
+          },
+      });
     });
 
     expect(wait_until([&] {
@@ -6407,22 +6386,25 @@ int main(int, char** argv) {
     auto dispatcher = std::make_shared<pqrs::dispatcher::dispatcher>(time_source);
     prepare_socket_file_path(server_socket_file_path);
     std::atomic_size_t verification_count = 0;
+    std::atomic_size_t bound_count = 0;
+    std::atomic_size_t connected_count = 0;
     auto server = pqrs::unix_domain_stream::impl::state_test_access::make<pqrs::unix_domain_stream::impl::server_state>(
-        dispatcher, server_socket_file_path, make_options().server,
+        dispatcher,
+        server_socket_file_path,
+        make_options().server,
         [&](const auto&) {
           ++verification_count;
           return true;
+        },
+        {
+            .bound = [&] {
+              ++bound_count;
+            },
+            .session_started = [&](const auto&, const auto&) {
+              ++connected_count;
+            },
         });
-    std::atomic_size_t bound_count = 0;
-    std::atomic_size_t connected_count = 0;
-    auto server_subscription = server->connect({
-        .bound = [&] {
-          ++bound_count;
-        },
-        .session_started = [&](const auto&, const auto&) {
-          ++connected_count;
-        },
-    });
+
     server->start();
     expect(wait_until([&] {
       return bound_count.load() == 1;
@@ -6504,38 +6486,38 @@ int main(int, char** argv) {
       auto time_source = std::make_shared<pqrs::dispatcher::hardware_time_source>();
       auto dispatcher = std::make_shared<pqrs::dispatcher::dispatcher>(time_source);
       prepare_socket_file_path(server_socket_file_path);
-      auto server = pqrs::unix_domain_stream::impl::state_test_access::make<pqrs::unix_domain_stream::impl::server_state>(
-          dispatcher, server_socket_file_path, make_options().server,
-          pqrs::unix_domain_stream::default_verify_peer);
       std::promise<void> bound;
-      auto server_subscription = server->connect({
-          .bound = [&] {
-            bound.set_value();
-          },
-      });
+      std::promise<pqrs::unix_domain_stream::session_context> connected;
+      std::atomic_size_t closed_count = 0;
+      pqrs::unix_domain_stream::peer_id id{0};
+      auto server = pqrs::unix_domain_stream::impl::state_test_access::make<pqrs::unix_domain_stream::impl::server_state>(
+          dispatcher,
+          server_socket_file_path,
+          make_options().server,
+          pqrs::unix_domain_stream::default_verify_peer,
+          {
+              .bound = [&] {
+                bound.set_value();
+              },
+              .session_started = [&](const auto& context, const auto&) {
+                connected.set_value(context);
+              },
+              .session_ended = [&](const auto& context, const auto&) {
+                auto closed_id = context.peer.value();
+                expect(closed_id == id);
+                expect(dispatcher->dispatcher_thread());
+                ++closed_count;
+              },
+          });
+
       server->start();
       expect(bound.get_future().wait_for(std::chrono::seconds(3)) == std::future_status::ready);
 
-      std::promise<pqrs::unix_domain_stream::session_context> connected;
-      auto server_peer_connected_subscription = server->connect({
-          .session_started = [&](const auto& context, const auto&) {
-            connected.set_value(context);
-          },
-      });
       asio::io_context io_ctx;
       asio::local::stream_protocol::socket socket(io_ctx);
       socket.connect(asio::local::stream_protocol::endpoint(server_socket_file_path));
       const auto context = connected.get_future().get();
-      const auto id = context.peer.value();
-      std::atomic_size_t closed_count = 0;
-      auto server_peer_closed_subscription = server->connect({
-          .session_ended = [&](const auto& context, const auto&) {
-            auto closed_id = context.peer.value();
-            expect(closed_id == id);
-            expect(dispatcher->dispatcher_thread());
-            ++closed_count;
-          },
-      });
+      id = context.peer.value();
 
       // Observe peer destruction without extending its lifetime.
       std::promise<std::weak_ptr<pqrs::unix_domain_stream::impl::peer>> peer_promise;
@@ -6605,44 +6587,45 @@ int main(int, char** argv) {
     auto time_source = std::make_shared<pqrs::dispatcher::hardware_time_source>();
     auto dispatcher = std::make_shared<pqrs::dispatcher::dispatcher>(time_source);
     prepare_socket_file_path(server_socket_file_path);
-    auto server = pqrs::unix_domain_stream::impl::state_test_access::make<pqrs::unix_domain_stream::impl::server_state>(
-        dispatcher, server_socket_file_path, make_options().server,
-        pqrs::unix_domain_stream::default_verify_peer);
     std::promise<void> bound;
-    auto server_subscription = server->connect({
-        .bound = [&] {
-          bound.set_value();
-        },
-    });
-    server->start();
-    expect(bound.get_future().wait_for(std::chrono::seconds(3)) == std::future_status::ready);
     std::promise<pqrs::unix_domain_stream::peer_id> connected;
-    auto server_peer_connected_subscription = server->connect({
-        .session_started = [&](const auto& context, const auto&) {
-          auto id = context.peer.value();
-          connected.set_value(id);
-        },
-    });
+    std::atomic_size_t closed_count = 0;
     asio::io_context io_ctx;
     asio::local::stream_protocol::socket socket(io_ctx);
+    pqrs::unix_domain_stream::peer_id id{0};
+    auto server = pqrs::unix_domain_stream::impl::state_test_access::make<pqrs::unix_domain_stream::impl::server_state>(
+        dispatcher,
+        server_socket_file_path,
+        make_options().server,
+        pqrs::unix_domain_stream::default_verify_peer,
+        {
+            .bound = [&] {
+              bound.set_value();
+            },
+            .session_started = [&](const auto& context, const auto&) {
+              auto id = context.peer.value();
+              connected.set_value(id);
+            },
+            .session_ended = [&](const auto& context, const auto&) {
+              auto closed_id = context.peer.value();
+              expect(closed_id == id);
+              expect(dispatcher->dispatcher_thread());
+              std::array<uint8_t, 1024> buffer;
+              asio::error_code error_code;
+              // Drain any heartbeat frames; an open socket would return would_block.
+              while (socket.read_some(asio::buffer(buffer), error_code) > 0) {
+              }
+              expect(error_code == asio::error::eof);
+              ++closed_count;
+            },
+        });
+
+    server->start();
+    expect(bound.get_future().wait_for(std::chrono::seconds(3)) == std::future_status::ready);
+
     socket.connect(asio::local::stream_protocol::endpoint(server_socket_file_path));
     socket.non_blocking(true);
-    auto id = connected.get_future().get();
-    std::atomic_size_t closed_count = 0;
-    auto server_peer_closed_subscription = server->connect({
-        .session_ended = [&](const auto& context, const auto&) {
-          auto closed_id = context.peer.value();
-          expect(closed_id == id);
-          expect(dispatcher->dispatcher_thread());
-          std::array<uint8_t, 1024> buffer;
-          asio::error_code error_code;
-          // Drain any heartbeat frames; an open socket would return would_block.
-          while (socket.read_some(asio::buffer(buffer), error_code) > 0) {
-          }
-          expect(error_code == asio::error::eof);
-          ++closed_count;
-        },
-    });
+    id = connected.get_future().get();
 
     // Pause the I/O thread after close_peer queues async_close, but before
     // async_close can run. The dispatcher must not report peer_closed yet.
@@ -6690,14 +6673,11 @@ int main(int, char** argv) {
     // Start the server and remember the peer id assigned to the client.
     std::unique_ptr<pqrs::unix_domain_stream::server> server;
     run_on_dispatcher(dispatcher, [&] {
-      server = make_transport<pqrs::unix_domain_stream::server>(
-          dispatcher,
-          server_socket_file_path,
-          options,
-          [](const auto&) {
-            return true;
-          },
-          {
+      server = make_transport<pqrs::unix_domain_stream::server>({
+          .dispatcher = dispatcher,
+          .socket_file_path = server_socket_file_path,
+          .options = options,
+          .handlers = {
               .bound = [&] {
                 server_bound = true;
               },
@@ -6706,7 +6686,8 @@ int main(int, char** argv) {
                 connected_session = context.session;
                 connected_peer_id = peer_id;
               },
-          });
+          },
+      });
     });
 
     expect(wait_until([&] {
@@ -6716,21 +6697,19 @@ int main(int, char** argv) {
     // Connect one client so the server has a target peer for async_request.
     std::unique_ptr<pqrs::unix_domain_stream::client> client;
     run_on_dispatcher(dispatcher, [&] {
-      client = make_transport<pqrs::unix_domain_stream::client>(
-          dispatcher,
-          server_socket_file_path,
-          options,
-          [](const auto&) {
-            return true;
-          },
-          {
+      client = make_transport<pqrs::unix_domain_stream::client>({
+          .dispatcher = dispatcher,
+          .socket_file_path = server_socket_file_path,
+          .options = options,
+          .handlers = {
               .session_started = [&](const auto&, auto&&) {
                 client_connected = true;
               },
               .request_received = [&](auto, auto&&) {
                 ++client_request_received_count;
               },
-          });
+          },
+      });
     });
 
     expect(wait_until([&] {
@@ -6787,14 +6766,11 @@ int main(int, char** argv) {
     // Start the server and remember the peer id assigned to the client.
     std::unique_ptr<pqrs::unix_domain_stream::server> server;
     run_on_dispatcher(dispatcher, [&] {
-      server = make_transport<pqrs::unix_domain_stream::server>(
-          dispatcher,
-          server_socket_file_path,
-          options,
-          [](const auto&) {
-            return true;
-          },
-          {
+      server = make_transport<pqrs::unix_domain_stream::server>({
+          .dispatcher = dispatcher,
+          .socket_file_path = server_socket_file_path,
+          .options = options,
+          .handlers = {
               .bound = [&] {
                 server_bound = true;
               },
@@ -6802,7 +6778,8 @@ int main(int, char** argv) {
                 auto peer_id = context.peer.value();
                 connected_peer_id = peer_id;
               },
-          });
+          },
+      });
     });
 
     expect(wait_until([&] {
@@ -6812,21 +6789,19 @@ int main(int, char** argv) {
     // Connect one client and count server-side requests that reach it.
     std::unique_ptr<pqrs::unix_domain_stream::client> client;
     run_on_dispatcher(dispatcher, [&] {
-      client = make_transport<pqrs::unix_domain_stream::client>(
-          dispatcher,
-          server_socket_file_path,
-          options,
-          [](const auto&) {
-            return true;
-          },
-          {
+      client = make_transport<pqrs::unix_domain_stream::client>({
+          .dispatcher = dispatcher,
+          .socket_file_path = server_socket_file_path,
+          .options = options,
+          .handlers = {
               .session_started = [&](const auto&, auto&&) {
                 client_connected = true;
               },
               .request_received = [&](auto, auto&&) {
                 ++client_request_received_count;
               },
-          });
+          },
+      });
     });
 
     expect(wait_until([&] {
@@ -6875,9 +6850,11 @@ int main(int, char** argv) {
 
     auto options = make_options();
 
-    auto server = make_transport<pqrs::unix_domain_stream::server>(dispatcher,
-                                                                   server_socket_file_path,
-                                                                   options);
+    auto server = make_transport<pqrs::unix_domain_stream::server>({
+        .dispatcher = dispatcher,
+        .socket_file_path = server_socket_file_path,
+        .options = options,
+    });
 
     expect(server->async_request(1, std::vector<uint8_t>{1}, [&expect](pqrs::unix_domain_stream::request_result) {
       expect(false) << "a rejected request must not invoke its completion";
@@ -6909,19 +6886,17 @@ int main(int, char** argv) {
     std::atomic_size_t connect_failed_count = 0;
     std::unique_ptr<pqrs::unix_domain_stream::client> client;
     run_on_dispatcher(dispatcher, [&] {
-      client = make_transport<pqrs::unix_domain_stream::client>(
-          dispatcher,
-          server_socket_file_path,
-          options,
-          [](const auto&) {
-            return true;
-          },
-          {
+      client = make_transport<pqrs::unix_domain_stream::client>({
+          .dispatcher = dispatcher,
+          .socket_file_path = server_socket_file_path,
+          .options = options,
+          .handlers = {
               .connect_failed = [&](auto&& error_code) {
                 expect(static_cast<bool>(error_code));
                 ++connect_failed_count;
               },
-          });
+          },
+      });
     });
 
     expect(wait_until([&] {
@@ -6961,19 +6936,17 @@ int main(int, char** argv) {
     std::atomic_size_t connect_failed_count = 0;
     std::unique_ptr<pqrs::unix_domain_stream::client> client;
     run_on_dispatcher(dispatcher, [&] {
-      client = make_transport<pqrs::unix_domain_stream::client>(
-          dispatcher,
-          server_socket_file_path,
-          options,
-          [](const auto&) {
-            return true;
-          },
-          {
+      client = make_transport<pqrs::unix_domain_stream::client>({
+          .dispatcher = dispatcher,
+          .socket_file_path = server_socket_file_path,
+          .options = options,
+          .handlers = {
               .connect_failed = [&](auto&& error_code) {
                 expect(static_cast<bool>(error_code));
                 ++connect_failed_count;
               },
-          });
+          },
+      });
     });
 
     std::this_thread::sleep_for(std::chrono::milliseconds(250));
@@ -7003,21 +6976,19 @@ int main(int, char** argv) {
     // Start the client before the server so the first connect attempt fails.
     std::unique_ptr<pqrs::unix_domain_stream::client> client;
     run_on_dispatcher(dispatcher, [&] {
-      client = make_transport<pqrs::unix_domain_stream::client>(
-          dispatcher,
-          server_socket_file_path,
-          options,
-          [](const auto&) {
-            return true;
-          },
-          {
+      client = make_transport<pqrs::unix_domain_stream::client>({
+          .dispatcher = dispatcher,
+          .socket_file_path = server_socket_file_path,
+          .options = options,
+          .handlers = {
               .session_started = [&](const auto&, auto&&) {
                 ++connected_count;
               },
               .connect_failed = [&](auto&&) {
                 ++connect_failed_count;
               },
-          });
+          },
+      });
     });
 
     expect(wait_until([&] {
@@ -7029,18 +7000,16 @@ int main(int, char** argv) {
     std::atomic_bool server_bound = false;
     std::unique_ptr<pqrs::unix_domain_stream::server> server;
     run_on_dispatcher(dispatcher, [&] {
-      server = make_transport<pqrs::unix_domain_stream::server>(
-          dispatcher,
-          server_socket_file_path,
-          options,
-          [](const auto&) {
-            return true;
-          },
-          {
+      server = make_transport<pqrs::unix_domain_stream::server>({
+          .dispatcher = dispatcher,
+          .socket_file_path = server_socket_file_path,
+          .options = options,
+          .handlers = {
               .bound = [&] {
                 server_bound = true;
               },
-          });
+          },
+      });
     });
 
     expect(wait_until([&] {
@@ -7075,21 +7044,19 @@ int main(int, char** argv) {
     // Echo data so the test can verify that the second connection is usable.
     std::unique_ptr<pqrs::unix_domain_stream::server> server;
     run_on_dispatcher(dispatcher, [&] {
-      server = make_transport<pqrs::unix_domain_stream::server>(
-          dispatcher,
-          server_socket_file_path,
-          options,
-          [](const auto&) {
-            return true;
-          },
-          {
+      server = make_transport<pqrs::unix_domain_stream::server>({
+          .dispatcher = dispatcher,
+          .socket_file_path = server_socket_file_path,
+          .options = options,
+          .handlers = {
               .bound = [&] {
                 server_bound = true;
               },
               .received = [&](auto peer_id, auto&& buffer) {
                 expect(server->async_send(peer_id, *buffer) == submission_result::accepted);
               },
-          });
+          },
+      });
     });
 
     expect(wait_until([&] {
@@ -7098,21 +7065,19 @@ int main(int, char** argv) {
 
     std::unique_ptr<pqrs::unix_domain_stream::client> client;
     run_on_dispatcher(dispatcher, [&] {
-      client = make_transport<pqrs::unix_domain_stream::client>(
-          dispatcher,
-          server_socket_file_path,
-          options,
-          [](const auto&) {
-            return true;
-          },
-          {
+      client = make_transport<pqrs::unix_domain_stream::client>({
+          .dispatcher = dispatcher,
+          .socket_file_path = server_socket_file_path,
+          .options = options,
+          .handlers = {
               .session_started = [&](const auto&, auto&&) {
                 ++client_connected_count;
               },
               .received = [&](auto&& buffer) {
                 client_received_count += buffer->size();
               },
-          });
+          },
+      });
     });
 
     expect(wait_until([&] {
@@ -7155,21 +7120,19 @@ int main(int, char** argv) {
 
     std::unique_ptr<pqrs::unix_domain_stream::client> client;
     run_on_dispatcher(dispatcher, [&] {
-      client = make_transport<pqrs::unix_domain_stream::client>(
-          dispatcher,
-          server_socket_file_path,
-          options,
-          [](const auto&) {
-            return true;
-          },
-          {
+      client = make_transport<pqrs::unix_domain_stream::client>({
+          .dispatcher = dispatcher,
+          .socket_file_path = server_socket_file_path,
+          .options = options,
+          .handlers = {
               .session_started = [&](const auto&, auto&&) {
                 ++connected_count;
               },
               .connect_failed = [&](auto&&) {
                 ++connect_failed_count;
               },
-          });
+          },
+      });
     });
 
     expect(wait_until([&] {
@@ -7184,18 +7147,16 @@ int main(int, char** argv) {
     std::atomic_bool server_bound = false;
     std::unique_ptr<pqrs::unix_domain_stream::server> server;
     run_on_dispatcher(dispatcher, [&] {
-      server = make_transport<pqrs::unix_domain_stream::server>(
-          dispatcher,
-          server_socket_file_path,
-          options,
-          [](const auto&) {
-            return true;
-          },
-          {
+      server = make_transport<pqrs::unix_domain_stream::server>({
+          .dispatcher = dispatcher,
+          .socket_file_path = server_socket_file_path,
+          .options = options,
+          .handlers = {
               .bound = [&] {
                 server_bound = true;
               },
-          });
+          },
+      });
     });
 
     expect(wait_until([&] {
@@ -7240,14 +7201,11 @@ int main(int, char** argv) {
     std::unique_ptr<pqrs::unix_domain_stream::server> server;
     std::unique_ptr<pqrs::unix_domain_stream::client> client;
     run_on_dispatcher(dispatcher, [&] {
-      server = make_transport<pqrs::unix_domain_stream::server>(
-          dispatcher,
-          server_socket_file_path,
-          server_options(limits),
-          [](const auto&) {
-            return true;
-          },
-          {
+      server = make_transport<pqrs::unix_domain_stream::server>({
+          .dispatcher = dispatcher,
+          .socket_file_path = server_socket_file_path,
+          .options = server_options(limits),
+          .handlers = {
               .session_started = [&](const auto& context, const auto&) {
                 auto id = context.peer.value();
                 connected_peer = id;
@@ -7257,17 +7215,15 @@ int main(int, char** argv) {
                 expect(server->async_respond(request, oversized) == submission_result::permanent_failure);
                 expect(server->async_respond(request, *data) == submission_result::accepted);
               },
-          });
+          },
+      });
     });
     run_on_dispatcher(dispatcher, [&] {
-      client = make_transport<pqrs::unix_domain_stream::client>(
-          dispatcher,
-          server_socket_file_path,
-          client_options(limits),
-          [](const auto&) {
-            return true;
-          },
-          {
+      client = make_transport<pqrs::unix_domain_stream::client>({
+          .dispatcher = dispatcher,
+          .socket_file_path = server_socket_file_path,
+          .options = client_options(limits),
+          .handlers = {
               .session_started = [&](const auto&, const auto&) {
                 ++client_connections;
               },
@@ -7275,7 +7231,8 @@ int main(int, char** argv) {
                 expect(client->async_respond(request, oversized) == submission_result::permanent_failure);
                 expect(client->async_respond(request, *data) == submission_result::accepted);
               },
-          });
+          },
+      });
     });
 
     if (expect(wait_until([&] {
@@ -7335,38 +7292,34 @@ int main(int, char** argv) {
 
       std::unique_ptr<pqrs::unix_domain_stream::server> server;
       run_on_dispatcher(dispatcher, [&] {
-        server = make_transport<pqrs::unix_domain_stream::server>(
-            dispatcher,
-            server_socket_file_path,
-            server_options(common),
-            [](const auto&) {
-              return true;
-            },
-            {
+        server = make_transport<pqrs::unix_domain_stream::server>({
+            .dispatcher = dispatcher,
+            .socket_file_path = server_socket_file_path,
+            .options = server_options(common),
+            .handlers = {
                 .received = [&](auto, auto data) {
                   received.set_value(*data);
                 },
                 .request_received = [&](auto request, auto data) {
                   expect(server->async_respond(request, *data) == submission_result::accepted);
                 },
-            });
+            },
+        });
       });
 
       std::unique_ptr<pqrs::unix_domain_stream::client> client;
       std::atomic_bool connected = false;
       run_on_dispatcher(dispatcher, [&] {
-        client = make_transport<pqrs::unix_domain_stream::client>(
-            dispatcher,
-            server_socket_file_path,
-            client_options(common),
-            [](const auto&) {
-              return true;
-            },
-            {
+        client = make_transport<pqrs::unix_domain_stream::client>({
+            .dispatcher = dispatcher,
+            .socket_file_path = server_socket_file_path,
+            .options = client_options(common),
+            .handlers = {
                 .session_started = [&](const auto&, const auto&) {
                   connected = true;
                 },
-            });
+            },
+        });
       });
 
       if (!expect(wait_until([&] {
@@ -7408,14 +7361,18 @@ int main(int, char** argv) {
     auto time_source = std::make_shared<pqrs::dispatcher::hardware_time_source>();
     auto dispatcher = std::make_shared<pqrs::dispatcher::dispatcher>(time_source);
     prepare_socket_file_path(server_socket_file_path);
-    auto server = impl::state_test_access::make<impl::server_state>(
-        dispatcher, server_socket_file_path, make_options().server, default_verify_peer);
     std::atomic_size_t bound_count = 0;
-    auto subscription = server->connect({
-        .bound = [&] {
-          ++bound_count;
-        },
-    });
+    auto server = impl::state_test_access::make<impl::server_state>(
+        dispatcher,
+        server_socket_file_path,
+        make_options().server,
+        default_verify_peer,
+        {
+            .bound = [&] {
+              ++bound_count;
+            },
+        });
+
     server->start();
 
     if (expect(wait_until([&] {
@@ -7484,14 +7441,18 @@ int main(int, char** argv) {
              .write_timeout = std::chrono::hours(1)},
             {.socket_path_health_check_interval = std::chrono::hours(1),
              .socket_path_health_check_timeout = std::chrono::hours(1)});
-        auto server = pqrs::unix_domain_stream::impl::state_test_access::make<pqrs::unix_domain_stream::impl::server_state>(
-            dispatcher, server_socket_file_path, options, pqrs::unix_domain_stream::default_verify_peer);
         std::atomic_size_t bound_count = 0;
-        auto server_subscription = server->connect({
-            .bound = [&] {
-              ++bound_count;
-            },
-        });
+        auto server = pqrs::unix_domain_stream::impl::state_test_access::make<pqrs::unix_domain_stream::impl::server_state>(
+            dispatcher,
+            server_socket_file_path,
+            options,
+            pqrs::unix_domain_stream::default_verify_peer,
+            {
+                .bound = [&] {
+                  ++bound_count;
+                },
+            });
+
         server->start();
         expect(wait_until([&] {
           return bound_count.load() == 1;
@@ -7669,15 +7630,11 @@ int main(int, char** argv) {
     // Server health checks are internal and must not look like normal peers.
     std::unique_ptr<pqrs::unix_domain_stream::server> server;
     run_on_dispatcher(dispatcher, [&] {
-      server = make_transport<pqrs::unix_domain_stream::server>(
-          dispatcher,
-          server_socket_file_path,
-          options,
-          [&](auto&&) {
-            ++verify_peer_count;
-            return true;
-          },
-          {
+      server = make_transport<pqrs::unix_domain_stream::server>({
+          .dispatcher = dispatcher,
+          .socket_file_path = server_socket_file_path,
+          .options = options,
+          .handlers = {
               .bound = [&] {
                 ++bound_count;
               },
@@ -7687,7 +7644,12 @@ int main(int, char** argv) {
               .received = [&](auto peer_id, auto&& buffer) {
                 expect(server->async_send(peer_id, *buffer) == submission_result::accepted);
               },
-          });
+          },
+          .verify_peer = [&](auto&&) {
+            ++verify_peer_count;
+            return true;
+          },
+      });
     });
 
     expect(wait_until([&] {
@@ -7708,21 +7670,19 @@ int main(int, char** argv) {
     std::atomic_bool client_connected = false;
     std::unique_ptr<pqrs::unix_domain_stream::client> client;
     run_on_dispatcher(dispatcher, [&] {
-      client = make_transport<pqrs::unix_domain_stream::client>(
-          dispatcher,
-          server_socket_file_path,
-          options,
-          [](const auto&) {
-            return true;
-          },
-          {
+      client = make_transport<pqrs::unix_domain_stream::client>({
+          .dispatcher = dispatcher,
+          .socket_file_path = server_socket_file_path,
+          .options = options,
+          .handlers = {
               .session_started = [&](const auto&, auto&&) {
                 client_connected = true;
               },
               .received = [&](auto&& buffer) {
                 client_received_count += buffer->size();
               },
-          });
+          },
+      });
     });
 
     expect(wait_until([&] {
@@ -7771,14 +7731,11 @@ int main(int, char** argv) {
     // Use a raw socket so only the frame header is sent.
     std::unique_ptr<pqrs::unix_domain_stream::server> server;
     run_on_dispatcher(dispatcher, [&] {
-      server = make_transport<pqrs::unix_domain_stream::server>(
-          dispatcher,
-          server_socket_file_path,
-          options,
-          [](const auto&) {
-            return true;
-          },
-          {
+      server = make_transport<pqrs::unix_domain_stream::server>({
+          .dispatcher = dispatcher,
+          .socket_file_path = server_socket_file_path,
+          .options = options,
+          .handlers = {
               .bound = [&] {
                 server_bound = true;
               },
@@ -7789,7 +7746,8 @@ int main(int, char** argv) {
                 expect(error_code == asio::error::timed_out);
                 peer_error_occurred = true;
               },
-          });
+          },
+      });
     });
 
     expect(wait_until([&] {
@@ -7849,14 +7807,11 @@ int main(int, char** argv) {
 
     std::unique_ptr<pqrs::unix_domain_stream::server> server;
     run_on_dispatcher(dispatcher, [&] {
-      server = make_transport<pqrs::unix_domain_stream::server>(
-          dispatcher,
-          server_socket_file_path,
-          options,
-          [](const auto&) {
-            return true;
-          },
-          {
+      server = make_transport<pqrs::unix_domain_stream::server>({
+          .dispatcher = dispatcher,
+          .socket_file_path = server_socket_file_path,
+          .options = options,
+          .handlers = {
               .bound = [&] {
                 server_bound = true;
               },
@@ -7873,7 +7828,8 @@ int main(int, char** argv) {
                   ++invalid_argument_error_count;
                 }
               },
-          });
+          },
+      });
     });
 
     expect(wait_until([&] {
@@ -8026,14 +7982,11 @@ int main(int, char** argv) {
     // Connect a raw socket that never sends any frames or heartbeats.
     std::unique_ptr<pqrs::unix_domain_stream::server> server;
     run_on_dispatcher(dispatcher, [&] {
-      server = make_transport<pqrs::unix_domain_stream::server>(
-          dispatcher,
-          server_socket_file_path,
-          options,
-          [](const auto&) {
-            return true;
-          },
-          {
+      server = make_transport<pqrs::unix_domain_stream::server>({
+          .dispatcher = dispatcher,
+          .socket_file_path = server_socket_file_path,
+          .options = options,
+          .handlers = {
               .bound = [&] {
                 server_bound = true;
               },
@@ -8047,7 +8000,8 @@ int main(int, char** argv) {
                 expect(error_code == asio::error::timed_out);
                 peer_error_occurred = true;
               },
-          });
+          },
+      });
     });
 
     expect(wait_until([&] {
@@ -8107,14 +8061,11 @@ int main(int, char** argv) {
     // Echo user data while both sides are also exchanging heartbeat frames.
     std::unique_ptr<pqrs::unix_domain_stream::server> server;
     run_on_dispatcher(dispatcher, [&] {
-      server = make_transport<pqrs::unix_domain_stream::server>(
-          dispatcher,
-          server_socket_file_path,
-          options,
-          [](const auto&) {
-            return true;
-          },
-          {
+      server = make_transport<pqrs::unix_domain_stream::server>({
+          .dispatcher = dispatcher,
+          .socket_file_path = server_socket_file_path,
+          .options = options,
+          .handlers = {
               .bound = [&] {
                 server_bound = true;
               },
@@ -8122,7 +8073,8 @@ int main(int, char** argv) {
                 server_received_count += buffer->size();
                 expect(server->async_send(peer_id, *buffer) == submission_result::accepted);
               },
-          });
+          },
+      });
     });
 
     expect(wait_until([&] {
@@ -8131,21 +8083,19 @@ int main(int, char** argv) {
 
     std::unique_ptr<pqrs::unix_domain_stream::client> client;
     run_on_dispatcher(dispatcher, [&] {
-      client = make_transport<pqrs::unix_domain_stream::client>(
-          dispatcher,
-          server_socket_file_path,
-          options,
-          [](const auto&) {
-            return true;
-          },
-          {
+      client = make_transport<pqrs::unix_domain_stream::client>({
+          .dispatcher = dispatcher,
+          .socket_file_path = server_socket_file_path,
+          .options = options,
+          .handlers = {
               .session_started = [&](const auto&, auto&&) {
                 client_connected = true;
               },
               .received = [&](auto&& buffer) {
                 client_received_count += buffer->size();
               },
-          });
+          },
+      });
     });
 
     expect(wait_until([&] {
@@ -8180,29 +8130,37 @@ int main(int, char** argv) {
     std::unique_ptr<server> listener;
     std::unique_ptr<client> connection;
     run_on_dispatcher(dispatcher, [&] {
-      listener = make_transport<server>(dispatcher, server_socket_file_path, {}, default_verify_peer, {
-                                                                                                          .session_started = [&](const auto& context, const auto&) {
-                                                                                                            id = context.peer.value();
-                                                                                                            server_session = context.session;
-                                                                                                          },
-                                                                                                          .received = [&](auto, auto) {
-                                                                                                            ++deliveries;
-                                                                                                          },
-                                                                                                          .request_received = [&](auto request, auto data) {
-                                                                                                            expect(listener->async_respond(request, *data) == submission_result::accepted);
-                                                                                                          },
-                                                                                                      });
-      connection = make_transport<client>(dispatcher, server_socket_file_path, {}, default_client_verify_peer, {
-                                                                                                                   .session_started = [&](const auto& context, const auto&) {
-                                                                                                                     client_session = context.session;
-                                                                                                                   },
-                                                                                                                   .received = [&](auto) {
-                                                                                                                     ++deliveries;
-                                                                                                                   },
-                                                                                                                   .request_received = [&](auto request, auto data) {
-                                                                                                                     expect(connection->async_respond(request, *data) == submission_result::accepted);
-                                                                                                                   },
-                                                                                                               });
+      listener = make_transport<server>({
+          .dispatcher = dispatcher,
+          .socket_file_path = server_socket_file_path,
+          .handlers = {
+              .session_started = [&](const auto& context, const auto&) {
+                id = context.peer.value();
+                server_session = context.session;
+              },
+              .received = [&](auto, auto) {
+                ++deliveries;
+              },
+              .request_received = [&](auto request, auto data) {
+                expect(listener->async_respond(request, *data) == submission_result::accepted);
+              },
+          },
+      });
+      connection = make_transport<client>({
+          .dispatcher = dispatcher,
+          .socket_file_path = server_socket_file_path,
+          .handlers = {
+              .session_started = [&](const auto& context, const auto&) {
+                client_session = context.session;
+              },
+              .received = [&](auto) {
+                ++deliveries;
+              },
+              .request_received = [&](auto request, auto data) {
+                expect(connection->async_respond(request, *data) == submission_result::accepted);
+              },
+          },
+      });
     });
     expect(wait_until([&] {
       return id != 0 && client_session != 0;
@@ -8250,10 +8208,9 @@ int main(int, char** argv) {
         prepare_socket_file_path(server_socket_file_path);
         std::atomic<peer_id> id{0};
         std::atomic_bool connected{false};
-        std::atomic_size_t failures{0}, other_failures{0}, remaining_notifications{0};
+        std::atomic_size_t failures{0}, other_failures{0}, received_notifications{0};
         std::unique_ptr<server> listener;
         std::unique_ptr<client> connection;
-        pqrs::signal_slot::scoped_connection extra;
         auto report_failure = [&](std::exception_ptr error) {
           expect(dispatcher->dispatcher_thread());
           try {
@@ -8263,49 +8220,56 @@ int main(int, char** argv) {
           throw std::runtime_error("failure reporter failed");
         };
         run_on_dispatcher(dispatcher, [&] {
-          listener = make_transport<server>(dispatcher, server_socket_file_path, {}, default_verify_peer, {
-                                                                                                              .transport_failed = report_failure,
-                                                                                                              .session_started = [&](const auto& context, const auto&) {
-                                                                                                                id = context.peer.value();
-                                                                                                              },
-                                                                                                              .received = [&](auto, auto) {
-                                                                                                                if (server_fails) { throw std::runtime_error("callback failed"); }
-                                                                                                              },
-                                                                                                              .request_received = [&](auto request, auto data) {
-                                                                                                                expect(listener->async_respond(request, *data) == submission_result::accepted);
-                                                                                                              },
-                                                                                                          });
-          connection = make_transport<client>(dispatcher, server_socket_file_path, {}, default_client_verify_peer, {
-                                                                                                                       .transport_failed = report_failure,
-                                                                                                                       .session_started = [&](const auto&, const auto&) {
-                                                                                                                         connected = true;
-                                                                                                                       },
-                                                                                                                       .received = [&](auto) {
-                                                                                                                         if (!server_fails) { throw std::runtime_error("callback failed"); }
-                                                                                                                       },
-                                                                                                                       .request_received = [&](auto request, auto data) {
-                                                                                                                         expect(connection->async_respond(request, *data) == submission_result::accepted);
-                                                                                                                       },
-                                                                                                                   });
-          if (server_fails) {
-            extra = listener->connect({
-                .transport_failed = [&](auto) {
-                  ++other_failures;
-                },
-                .received = [&](auto, auto) {
-                  ++remaining_notifications;
-                },
-            });
-          } else {
-            extra = connection->connect({
-                .transport_failed = [&](auto) {
-                  ++other_failures;
-                },
-                .received = [&](auto) {
-                  ++remaining_notifications;
-                },
-            });
-          }
+          listener = make_transport<server>({
+              .dispatcher = dispatcher,
+              .socket_file_path = server_socket_file_path,
+              .handlers = {
+                  .transport_failed = [&](auto error) {
+                    if (server_fails) {
+                      report_failure(error);
+                    } else {
+                      ++other_failures;
+                    }
+                  },
+                  .session_started = [&](const auto& context, const auto&) {
+                    id = context.peer.value();
+                  },
+                  .received = [&](auto, auto) {
+                    if (server_fails) {
+                      ++received_notifications;
+                      throw std::runtime_error("callback failed");
+                    }
+                  },
+                  .request_received = [&](auto request, auto data) {
+                    expect(listener->async_respond(request, *data) == submission_result::accepted);
+                  },
+              },
+          });
+          connection = make_transport<client>({
+              .dispatcher = dispatcher,
+              .socket_file_path = server_socket_file_path,
+              .handlers = {
+                  .transport_failed = [&](auto error) {
+                    if (!server_fails) {
+                      report_failure(error);
+                    } else {
+                      ++other_failures;
+                    }
+                  },
+                  .session_started = [&](const auto&, const auto&) {
+                    connected = true;
+                  },
+                  .received = [&](auto) {
+                    if (!server_fails) {
+                      ++received_notifications;
+                      throw std::runtime_error("callback failed");
+                    }
+                  },
+                  .request_received = [&](auto request, auto data) {
+                    expect(connection->async_respond(request, *data) == submission_result::accepted);
+                  },
+              },
+          });
         });
         expect(wait_until([&] {
           return connected && id != 0;
@@ -8320,9 +8284,10 @@ int main(int, char** argv) {
           expect((server_fails ? connection->async_send({42}) : listener->async_send(id, {42})) == submission_result::accepted);
         }
         expect(wait_until([&] {
-          return failures == 1 && other_failures == 1;
+          return failures == 1;
         })) << fatal;
-        expect(remaining_notifications.load() == (completion_throws ? 0u : 1u));
+        expect(other_failures.load() == 0_u);
+        expect(received_notifications.load() == (completion_throws ? 0u : 1u));
         expect((server_fails ? listener->async_send(id, {42}) : connection->async_send({42})) == submission_result::permanent_failure);
         auto completion = [&expect](request_result) {
           expect(false) << "failed transports must not deliver requests";
@@ -8330,7 +8295,6 @@ int main(int, char** argv) {
         expect((server_fails ? listener->async_request(id, {42}, completion) : connection->async_request({42}, completion)) == submission_result::permanent_failure);
         expect(wait_dispatcher_barrier(dispatcher));
         expect(failures.load() == 1_u);
-        extra.reset();
         connection.reset();
         listener.reset();
         dispatcher->terminate();
@@ -8346,8 +8310,9 @@ int main(int, char** argv) {
       for (bool finishing_probe : {false, true}) {
         auto clock = std::make_shared<pqrs::dispatcher::hardware_time_source>();
         auto dispatcher = std::make_shared<pqrs::dispatcher::dispatcher>(clock);
-        auto owner = state_test_access::make<server_state>(dispatcher, server_socket_file_path,
-                                                           server_options({}, {.max_peer_count = 1}), default_verify_peer);
+        auto owner = state_test_access::make<server_state>(
+            dispatcher, server_socket_file_path,
+            server_options({}, {.max_peer_count = 1}), default_verify_peer);
         run_on_dispatcher(dispatcher, [&] {
           server_test_access::start_notifications(*owner);
         });
@@ -8391,28 +8356,42 @@ int main(int, char** argv) {
     std::unique_ptr<client> first, second;
     const server_options options({}, {.socket_path_health_check_interval = 100ms, .socket_path_health_check_timeout = 100ms, .max_peer_count = 1});
     run_on_dispatcher(dispatcher, [&] {
-      listener = make_transport<server>(dispatcher, server_socket_file_path, options, default_verify_peer, {
-                                                                                                               .bound = [&] {
-                                                                                                                 ++bound;
-                                                                                                               },
-                                                                                                               .session_started = [&](const auto&, const auto&) {
-                                                                                                                 ++admitted;
-                                                                                                               },
-                                                                                                               .received = [&](auto, auto) {
-                                                                                                                 ++deliveries;
-                                                                                                               },
-                                                                                                           });
-      first = make_transport<client>(dispatcher, server_socket_file_path, client_options({}, {.reconnect_interval = 100ms}), default_client_verify_peer, {
-                                                                                                                                                             .session_started = [&](const auto&, const auto&) {
-                                                                                                                                                               ++first_ready;
-                                                                                                                                                             },
-                                                                                                                                                         });
+      listener = make_transport<server>({
+          .dispatcher = dispatcher,
+          .socket_file_path = server_socket_file_path,
+          .options = options,
+          .handlers = {
+              .bound = [&] {
+                ++bound;
+              },
+              .session_started = [&](const auto&, const auto&) {
+                ++admitted;
+              },
+              .received = [&](auto, auto) {
+                ++deliveries;
+              },
+          },
+      });
+      first = make_transport<client>({
+          .dispatcher = dispatcher,
+          .socket_file_path = server_socket_file_path,
+          .options = client_options({}, {.reconnect_interval = 100ms}),
+          .handlers = {
+              .session_started = [&](const auto&, const auto&) {
+                ++first_ready;
+              },
+          },
+      });
     });
     expect(wait_until([&] {
       return first_ready != 0 && admitted == 1;
     })) << fatal;
     const auto first_connections = first_ready.load();
-    second = make_transport<client>(dispatcher, server_socket_file_path, client_options({}, {.reconnect_interval = 100ms}));
+    second = make_transport<client>({
+        .dispatcher = dispatcher,
+        .socket_file_path = server_socket_file_path,
+        .options = client_options({}, {.reconnect_interval = 100ms}),
+    });
     // Span several health probes and reconnect attempts at the one-peer limit.
     std::this_thread::sleep_for(450ms);
     expect(bound.load() == 1_u);

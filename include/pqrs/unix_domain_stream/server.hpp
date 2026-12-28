@@ -8,7 +8,7 @@
 
 #include "impl/credentials.hpp"
 #include "impl/dispatcher_schedule.hpp"
-#include "impl/handler_signal.hpp"
+#include "impl/handler_dispatch.hpp"
 #include "impl/notification_scope.hpp"
 #include "impl/peer.hpp"
 #include "impl/request_manager.hpp"
@@ -74,8 +74,7 @@ private:
 public:
   struct handlers final {
     // A handler or request completion threw. This transport stops permanently; defer its destruction
-    // until signal delivery returns, then recreate it if service is still needed.
-    // Remaining subscribers receive the original notification before this signal.
+    // until this callback returns, then recreate it if service is still needed.
     std::function<void(std::exception_ptr)> transport_failed{};
     // Listener notifications.
     std::function<void()> bound{};
@@ -88,14 +87,6 @@ public:
     std::function<void(peer_id, not_null_shared_ptr_t<const std::vector<uint8_t>>)> received{};
     std::function<void(server_request, not_null_shared_ptr_t<const std::vector<uint8_t>>)> request_received{};
   };
-
-  [[nodiscard]] signal_slot::scoped_connection connect(const handlers& callbacks) const {
-    return notifications_.connect(callbacks);
-  }
-
-  [[nodiscard]] signal_slot::scoped_connection connect(handlers&& callbacks) const {
-    return notifications_.connect(std::move(callbacks));
-  }
 
   server_state(const server_state&) = delete;
 
@@ -233,16 +224,7 @@ public:
   }
 
 private:
-  handler_signal<handlers,
-                 &handlers::transport_failed,
-                 &handlers::bound,
-                 &handlers::bind_failed,
-                 &handlers::session_started,
-                 &handlers::session_ended,
-                 &handlers::peer_error_occurred,
-                 &handlers::received,
-                 &handlers::request_received>
-      notifications_;
+  handler_dispatch<handlers> notifications_;
 
   template <typename Handler, typename... Args>
   void notify(Handler handlers::* member, const Args&... args) {
@@ -252,15 +234,11 @@ private:
   }
 
   async_request_callback_with_context guard_callback(async_request_callback_with_context callback) {
-    return [this, callback = std::move(callback)](request_result result, request_completion_context context) {
+    return notifications_.guard([this, callback = std::move(callback)](request_result result, request_completion_context context) {
       if (!failed_.load()) {
-        try {
-          callback(std::move(result), context);
-        } catch (...) {
-          stop_on_callback_exception(std::current_exception());
-        }
+        callback(std::move(result), context);
       }
-    };
+    });
   }
 
   // Runs on the dispatcher. Stopping I/O is asynchronous; destruction waits for it.
@@ -954,15 +932,6 @@ public:
     }
     result->state_.start();
     return result;
-  }
-
-  // Retain the returned subscription to receive callbacks on the dispatcher.
-  [[nodiscard]] signal_slot::scoped_connection connect(const handlers& callbacks) const {
-    return state_.connect(callbacks);
-  }
-
-  [[nodiscard]] signal_slot::scoped_connection connect(handlers&& callbacks) const {
-    return state_.connect(std::move(callbacks));
   }
 
   server(const server&) = delete;

@@ -59,14 +59,18 @@ private:
       const std::filesystem::path& resolved_socket_file_path,
       const server_state* owner) {
     struct stat status{};
-    if (::lstat(resolved_socket_file_path.c_str(), &status) != 0) {
-      return {errno, std::generic_category()};
+    if (::lstat(resolved_socket_file_path.c_str(),
+                &status) != 0) {
+      return {errno,
+              std::generic_category()};
     }
     if (!S_ISSOCK(status.st_mode)) {
       return asio::error::address_in_use;
     }
     socket_file_path_owners_[resolved_socket_file_path] = {
-        owner, status.st_dev, status.st_ino};
+        owner,
+        status.st_dev,
+        status.st_ino};
     return {};
   }
 
@@ -90,7 +94,8 @@ private:
       owners.erase(it);
 
       struct stat status{};
-      if (::lstat(resolved_socket_file_path.c_str(), &status) == 0 &&
+      if (::lstat(resolved_socket_file_path.c_str(),
+                  &status) == 0 &&
           S_ISSOCK(status.st_mode) &&
           status.st_dev == entry.device &&
           status.st_ino == entry.inode) {
@@ -101,7 +106,8 @@ private:
 
   static std::error_code remove_socket_file(const std::filesystem::path& path) {
     std::error_code error_code;
-    const auto status = std::filesystem::symlink_status(path, error_code);
+    const auto status = std::filesystem::symlink_status(path,
+                                                        error_code);
     if (error_code == std::errc::no_such_file_or_directory ||
         status.type() == std::filesystem::file_type::not_found) {
       return {};
@@ -113,18 +119,21 @@ private:
       return asio::error::address_in_use;
     }
 
-    std::filesystem::remove(path, error_code);
+    std::filesystem::remove(path,
+                            error_code);
     return error_code;
   }
 
   [[nodiscard]] static std::filesystem::path make_socket_file_path_key(const std::filesystem::path& socket_file_path) {
     std::error_code error_code;
-    auto absolute_path = std::filesystem::absolute(socket_file_path, error_code);
+    auto absolute_path = std::filesystem::absolute(socket_file_path,
+                                                   error_code);
     if (error_code) {
       return socket_file_path.lexically_normal();
     }
 
-    auto key = std::filesystem::weakly_canonical(absolute_path, error_code);
+    auto key = std::filesystem::weakly_canonical(absolute_path,
+                                                 error_code);
     if (error_code) {
       return absolute_path.lexically_normal();
     }

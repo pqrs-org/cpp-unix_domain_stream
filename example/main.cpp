@@ -24,11 +24,17 @@ public:
     constructor_guard_.initialize(
         [&] {
           if (dispatcher_thread()) {
-            initialize(dispatcher, server_socket_file_path, server_options, client_options);
+            initialize(dispatcher,
+                       server_socket_file_path,
+                       server_options,
+                       client_options);
             return;
           }
           auto task = std::make_shared<std::packaged_task<void()>>([&] {
-            initialize(dispatcher, server_socket_file_path, server_options, client_options);
+            initialize(dispatcher,
+                       server_socket_file_path,
+                       server_options,
+                       client_options);
           });
           auto ready = task->get_future();
           if (!enqueue_to_dispatcher([task] {
@@ -72,31 +78,42 @@ private:
             .bind_failed = [](auto&& error_code) {
               std::cout << "server bind_failed:" << error_code.message() << std::endl;
             },
-            .session_started = [](const auto& context, auto&& credentials) {
+            .session_started = [](const auto& context,
+                                  auto&& credentials) {
               auto peer_id = context.peer.value();
               std::cout << "server session started peer_id:" << peer_id << " session_id:" << context.session << std::endl;
               example_app::output_peer_credentials(credentials);
             },
-            .session_ended = [](const auto& context, const auto& error) {
+            .session_ended = [](const auto& context,
+                                const auto& error) {
               std::cout << "server session ended peer_id:" << context.peer.value()
                         << " session_id:" << context.session << " " << error.message() << std::endl;
             },
-            .peer_error_occurred = [](auto peer_id, auto&& error_code) {
+            .peer_error_occurred = [](auto peer_id,
+                                      auto&& error_code) {
               std::cout << "server peer_error_occurred peer_id:" << peer_id << " " << error_code.message() << std::endl;
             },
-            .received = [this](auto peer_id, auto&& buffer) {
+            .received = [this](auto peer_id,
+                               auto&& buffer) {
               std::cout << "server received peer_id:" << peer_id << " size:" << buffer->size() << std::endl;
               output_received_data(*buffer);
 
-              report_submission("server async_send", server_->async_send(peer_id, *buffer));
+              report_submission("server async_send",
+                                server_->async_send(peer_id,
+                                                    *buffer));
             },
-            .request_received = [this](auto request, auto&& buffer) {
+            .request_received = [this](auto request,
+                                       auto&& buffer) {
               std::cout << "server request_received peer_id:" << request.peer() << " request_id:" << request.id() << " size:" << buffer->size() << std::endl;
               output_received_data(*buffer);
 
               auto response = make_buffer("response for ");
-              response.insert(std::end(response), std::begin(*buffer), std::end(*buffer));
-              report_submission("server async_respond", server_->async_respond(request, response));
+              response.insert(std::end(response),
+                              std::begin(*buffer),
+                              std::end(*buffer));
+              report_submission("server async_respond",
+                                server_->async_respond(request,
+                                                       response));
             },
         },
         .verify_peer = [](const auto& credentials) {
@@ -115,7 +132,8 @@ private:
         .socket_file_path = server_socket_file_path,
         .options = client_options,
         .handlers = {
-            .session_started = [this](const auto& context, const auto& credentials) {
+            .session_started = [this](const auto& context,
+                                      const auto& credentials) {
               std::cout << "client session started session_id:" << context.session << std::endl;
               output_peer_credentials(credentials);
 
@@ -126,31 +144,38 @@ private:
               {
                 std::vector<uint8_t> buffer;
                 buffer.push_back('1');
-                report_submission("client async_send", client_->async_send(buffer));
+                report_submission("client async_send",
+                                  client_->async_send(buffer));
               }
               {
                 std::vector<uint8_t> buffer;
                 buffer.push_back('1');
                 buffer.push_back('2');
-                report_submission("client async_send", client_->async_send(buffer));
+                report_submission("client async_send",
+                                  client_->async_send(buffer));
               }
               {
-                std::vector<uint8_t> buffer(30 * 1024, '3');
-                report_submission("client async_send", client_->async_send(buffer));
+                std::vector<uint8_t> buffer(30 * 1024,
+                                            '3');
+                report_submission("client async_send",
+                                  client_->async_send(buffer));
               }
               {
-                report_submission("client async_send", client_->async_send(make_buffer("Type control-c to quit.")));
+                report_submission("client async_send",
+                                  client_->async_send(make_buffer("Type control-c to quit.")));
               }
               {
                 report_submission("client async_request 1",
                                   client_->async_request(make_buffer("request 1"),
                                                          [](auto result) {
-                                                           output_async_request_result("client async_request 1", std::move(result));
+                                                           output_async_request_result("client async_request 1",
+                                                                                       std::move(result));
                                                          }));
                 report_submission("client async_request 2",
                                   client_->async_request(make_buffer("request 2"),
                                                          [](auto result) {
-                                                           output_async_request_result("client async_request 2", std::move(result));
+                                                           output_async_request_result("client async_request 2",
+                                                                                       std::move(result));
                                                          }));
               }
             },
@@ -161,7 +186,8 @@ private:
             .connect_failed = [](auto&& error_code) {
               std::cout << "client connect_failed:" << error_code.message() << std::endl;
             },
-            .session_ended = [](const auto& context, const auto& error) {
+            .session_ended = [](const auto& context,
+                                const auto& error) {
               std::cout << "client session ended session_id:" << context.session << " " << error.message() << std::endl;
             },
             .error_occurred = [](auto&& error_code) {
@@ -171,13 +197,18 @@ private:
               std::cout << "client received size:" << buffer->size() << std::endl;
               example_app::output_received_data(*buffer);
             },
-            .request_received = [this](auto request, auto&& buffer) {
+            .request_received = [this](auto request,
+                                       auto&& buffer) {
               std::cout << "client request_received request_id:" << request.id() << " size:" << buffer->size() << std::endl;
               output_received_data(*buffer);
 
               auto response = make_buffer("response for ");
-              response.insert(std::end(response), std::begin(*buffer), std::end(*buffer));
-              report_submission("client async_respond", client_->async_respond(request, response));
+              response.insert(std::end(response),
+                              std::begin(*buffer),
+                              std::end(*buffer));
+              report_submission("client async_respond",
+                                client_->async_respond(request,
+                                                       response));
             },
         },
     });
@@ -229,7 +260,8 @@ private:
   }
 
   static std::vector<uint8_t> make_buffer(const std::string& string) {
-    return std::vector<uint8_t>(std::begin(string), std::end(string));
+    return std::vector<uint8_t>(std::begin(string),
+                                std::end(string));
   }
 
   static void output_async_request_result(const std::string& label,
@@ -254,9 +286,16 @@ int main() {
   // Block SIGINT before creating worker threads so the main thread can wait for it.
   sigset_t signals;
   sigemptyset(&signals);
-  sigaddset(&signals, SIGINT);
-  if (const auto error = pthread_sigmask(SIG_BLOCK, &signals, nullptr); error != 0) {
-    std::cerr << "Could not block SIGINT: " << std::error_code(error, std::generic_category()).message() << std::endl;
+  sigaddset(&signals,
+            SIGINT);
+  if (const auto error = pthread_sigmask(SIG_BLOCK,
+                                         &signals,
+                                         nullptr);
+      error != 0) {
+    std::cerr << "Could not block SIGINT: " << std::error_code(error,
+                                                               std::generic_category())
+                                                   .message()
+              << std::endl;
     return 1;
   }
 
@@ -265,7 +304,8 @@ int main() {
 
   std::filesystem::path server_socket_file_path("tmp/server.sock");
   std::error_code error_code;
-  std::filesystem::create_directories(server_socket_file_path.parent_path(), error_code);
+  std::filesystem::create_directories(server_socket_file_path.parent_path(),
+                                      error_code);
 
   pqrs::unix_domain_stream::server_options server_options{
       {
@@ -284,11 +324,15 @@ int main() {
   int wait_error = 0;
   bool valid = false;
   {
-    example_app app(dispatcher, server_socket_file_path, server_options, client_options);
+    example_app app(dispatcher,
+                    server_socket_file_path,
+                    server_options,
+                    client_options);
     valid = app.valid();
     if (valid) {
       int received_signal;
-      wait_error = sigwait(&signals, &received_signal);
+      wait_error = sigwait(&signals,
+                           &received_signal);
     }
   }
 
@@ -301,7 +345,10 @@ int main() {
   }
 
   if (wait_error != 0) {
-    std::cerr << "Could not wait for SIGINT: " << std::error_code(wait_error, std::generic_category()).message() << std::endl;
+    std::cerr << "Could not wait for SIGINT: " << std::error_code(wait_error,
+                                                                  std::generic_category())
+                                                      .message()
+              << std::endl;
     return 1;
   }
 

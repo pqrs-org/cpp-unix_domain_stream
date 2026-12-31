@@ -25,10 +25,12 @@ class async_operations final {
 
   class token final {
   public:
-    explicit token(const not_null_shared_ptr_t<state>& state) : state_(state.get()) {
+    explicit token(const not_null_shared_ptr_t<state>& state)
+        : state_(state.get()) {
       retain();
     }
-    token(const token& other) : state_(other.state_) {
+    token(const token& other)
+        : state_(other.state_) {
       if (state_) { retain(); }
     }
     token(token&&) noexcept = default;
@@ -60,14 +62,16 @@ class async_operations final {
 
     template <typename... Args>
     decltype(auto) operator()(Args&&... args) {
-      return std::invoke(function, std::forward<Args>(args)...);
+      return std::invoke(function,
+                         std::forward<Args>(args)...);
     }
   };
 
 public:
   template <typename Function>
   [[nodiscard]] auto track(Function function) const {
-    return operation<Function>{token(state_), std::move(function)};
+    return operation<Function>{token(state_),
+                               std::move(function)};
   }
 
   void wait() const {

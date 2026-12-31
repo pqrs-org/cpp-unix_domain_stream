@@ -17,12 +17,14 @@ class operation_deadline final {
 public:
   explicit operation_deadline(asio::any_io_executor executor,
                               not_null_shared_ptr_t<async_operations> operations = std::make_shared<async_operations>())
-      : operations_(std::move(operations)), timer_(std::move(executor)) {}
+      : operations_(std::move(operations)),
+        timer_(std::move(executor)) {}
 
   template <typename Handler>
   void start(std::chrono::milliseconds timeout, Handler on_expired) {
     const auto generation = ++generation_;
-    asio_helper::expires_after(timer_, timeout);
+    asio_helper::expires_after(timer_,
+                               timeout);
     timer_.async_wait(operations_->track([this, generation, on_expired = std::move(on_expired)](const auto& error) {
       // Asio cannot cancel a successful completion that is already queued.
       if (!error && generation == generation_) {

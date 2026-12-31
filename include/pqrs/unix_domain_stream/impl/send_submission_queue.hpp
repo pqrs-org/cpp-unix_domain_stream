@@ -28,7 +28,8 @@ class send_submission_queue final {
   class reservation final {
   public:
     reservation(const not_null_shared_ptr_t<usage>& state, size_t bytes)
-        : state_(state.get()), bytes_(bytes) {}
+        : state_(state.get()),
+          bytes_(bytes) {}
 
     reservation(reservation&&) noexcept = default;
 
@@ -48,7 +49,9 @@ class send_submission_queue final {
 public:
   send_submission_queue(size_t max_count, size_t max_bytes,
                         not_null_shared_ptr_t<async_operations> operations = std::make_shared<async_operations>())
-      : max_count_(max_count), max_bytes_(max_bytes), operations_(std::move(operations)) {}
+      : max_count_(max_count),
+        max_bytes_(max_bytes),
+        operations_(std::move(operations)) {}
 
   [[nodiscard]] bool fits(size_t bytes) const noexcept {
     return bytes <= max_bytes_;
@@ -75,7 +78,8 @@ public:
     }
 
     // If copying the payload or posting throws, the reservation is released.
-    reservation reserved(usage_, data.size());
+    reservation reserved(usage_,
+                         data.size());
     auto payload = data;
     asio::post(io_context,
                operations_->track([reserved = std::move(reserved), data = std::move(payload), function = make_function()] mutable {

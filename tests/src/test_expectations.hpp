@@ -67,7 +67,9 @@ public:
 
   ~test_expectations() {
     for (const auto& recorded : recorded_) {
-      boost::ut::expect(recorded->passed, recorded->location) << recorded->message.str();
+      boost::ut::expect(recorded->passed,
+                        recorded->location)
+          << recorded->message.str();
     }
   }
 
@@ -75,10 +77,12 @@ public:
   result operator()(const Expression& expression,
                     const boost::ut::reflection::source_location& location = boost::ut::reflection::source_location::current()) {
     if (std::this_thread::get_id() == test_thread_) {
-      return result(boost::ut::expect(static_cast<bool>(expression), location));
+      return result(boost::ut::expect(static_cast<bool>(expression),
+                                      location));
     }
 
-    auto recorded = std::make_shared<recorded_result>(static_cast<bool>(expression), location);
+    auto recorded = std::make_shared<recorded_result>(static_cast<bool>(expression),
+                                                      location);
     {
       std::lock_guard lock(mutex_);
       recorded_.push_back(recorded);

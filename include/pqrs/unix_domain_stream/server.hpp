@@ -57,7 +57,9 @@ private:
   friend class impl::server_state;
 
   server_request(peer_id peer_id, request_id id, std::weak_ptr<impl::peer> peer) noexcept
-      : id_(id), peer_id_(peer_id), peer_(std::move(peer)) {}
+      : id_(id),
+        peer_id_(peer_id),
+        peer_(std::move(peer)) {}
 
   request_id id_;
   peer_id peer_id_;
@@ -80,12 +82,22 @@ public:
     std::function<void()> bound{};
     std::function<void(const asio::error_code&)> bind_failed{};
 
-    std::function<void(const session_context&, const peer_credentials&)> session_started{};
+    std::function<void(const session_context&,
+                       const peer_credentials&)>
+        session_started{};
     // Reports the close reason for an announced session while the server is alive.
-    std::function<void(const session_context&, const std::error_code&)> session_ended{};
-    std::function<void(peer_id, const asio::error_code&)> peer_error_occurred{};
-    std::function<void(peer_id, not_null_shared_ptr_t<const std::vector<uint8_t>>)> received{};
-    std::function<void(server_request, not_null_shared_ptr_t<const std::vector<uint8_t>>)> request_received{};
+    std::function<void(const session_context&,
+                       const std::error_code&)>
+        session_ended{};
+    std::function<void(peer_id,
+                       const asio::error_code&)>
+        peer_error_occurred{};
+    std::function<void(peer_id,
+                       not_null_shared_ptr_t<const std::vector<uint8_t>>)>
+        received{};
+    std::function<void(server_request,
+                       not_null_shared_ptr_t<const std::vector<uint8_t>>)>
+        request_received{};
   };
 
   server_state(const server_state&) = delete;
@@ -101,7 +113,10 @@ public:
         notifications_(std::move(callbacks), [this](std::exception_ptr error) {
           stop_on_callback_exception(error);
         }),
-        socket_file_path_(socket_file_path), options_(options), verify_peer_(verify_peer), runtime_(std::move(runtime)) {
+        socket_file_path_(socket_file_path),
+        options_(options),
+        verify_peer_(verify_peer),
+        runtime_(std::move(runtime)) {
     dispatcher_client_constructor_exception_guard_.initialize();
   }
 
@@ -113,10 +128,11 @@ public:
     detach_from_dispatcher();
     notification_scope_.stop();
     notifications_.close();
-    asio::post(io_ctx_, operations_->track([this] {
-      close_acceptor();
-      close_all_peers();
-    }));
+    asio::post(io_ctx_,
+               operations_->track([this] {
+                 close_acceptor();
+                 close_all_peers();
+               }));
     operations_->wait();
   }
 
@@ -130,8 +146,13 @@ public:
   submission_result async_send(peer_id id,
                                const std::vector<uint8_t>& data, std::optional<session_id> expected_session = std::nullopt) {
     return submit(
-        id, data, protocol::type_size,
-        [](server_state&, const auto& peer, const auto& data, session_id) {
+        id,
+        data,
+        protocol::type_size,
+        [](server_state&,
+           const auto& peer,
+           const auto& data,
+           session_id) {
           if (peer) {
             peer->send(data);
           }
@@ -142,13 +163,20 @@ public:
   submission_result async_respond(const server_request& request,
                                   const std::vector<uint8_t>& data) {
     const auto result = submit(
-        request.peer(), data, protocol::request_body_prefix_size,
-        [request_id_value = request.id()](server_state&, const auto& peer, const auto& data, session_id) {
+        request.peer(),
+        data,
+        protocol::request_body_prefix_size,
+        [request_id_value = request.id()](server_state&,
+                                          const auto& peer,
+                                          const auto& data,
+                                          session_id) {
           if (peer) {
-            peer->send_response(request_id_value, data);
+            peer->send_response(request_id_value,
+                                data);
           }
         },
-        std::nullopt, &request);
+        std::nullopt,
+        &request);
     // A reply cannot be moved to a replacement connection or another server.
     return result == submission_result::retryable ? submission_result::permanent_failure : result;
   }
@@ -157,7 +185,11 @@ public:
                                   const std::vector<uint8_t>& data,
                                   async_request_callback callback,
                                   std::optional<session_id> expected_session = std::nullopt) {
-    return async_request(id, data, options_.common_parameters.request_timeout, std::move(callback), expected_session);
+    return async_request(id,
+                         data,
+                         options_.common_parameters.request_timeout,
+                         std::move(callback),
+                         expected_session);
   }
 
   submission_result async_request(peer_id id,
@@ -165,7 +197,11 @@ public:
                                   std::chrono::milliseconds timeout,
                                   async_request_callback callback,
                                   std::optional<session_id> expected_session = std::nullopt) {
-    return async_request_with_context(id, data, timeout, with_context(std::move(callback)), expected_session);
+    return async_request_with_context(id,
+                                      data,
+                                      timeout,
+                                      with_context(std::move(callback)),
+                                      expected_session);
   }
 
   submission_result async_request_with_context(peer_id id,
@@ -175,7 +211,8 @@ public:
     return async_request_with_context(id,
                                       data,
                                       options_.common_parameters.request_timeout,
-                                      std::move(callback), expected_session);
+                                      std::move(callback),
+                                      expected_session);
   }
 
   submission_result async_request_with_context(peer_id id,
@@ -189,8 +226,13 @@ public:
     callback = guard_callback(std::move(callback));
 
     return submit(
-        id, data, protocol::request_body_prefix_size,
-        [id, deadline = asio_helper::time_point::after(timeout), callback = std::move(callback)](server_state& self, const auto& peer, const auto& data, session_id session) mutable {
+        id,
+        data,
+        protocol::request_body_prefix_size,
+        [id, deadline = asio_helper::time_point::after(timeout), callback = std::move(callback)](server_state& self,
+                                                                                                 const auto& peer,
+                                                                                                 const auto& data,
+                                                                                                 session_id session) mutable {
           asio::error_code error;
           if (!peer) {
             error = asio::error::not_connected;
@@ -208,7 +250,11 @@ public:
             return;
           }
 
-          self.send_request(id, not_null_shared_ptr_t<impl::peer>(peer), data, deadline, std::move(callback));
+          self.send_request(id,
+                            not_null_shared_ptr_t<impl::peer>(peer),
+                            data,
+                            deadline,
+                            std::move(callback));
         },
         expected_session);
   }
@@ -229,14 +275,17 @@ private:
   template <typename Handler, typename... Args>
   void notify(Handler handlers::* member, const Args&... args) {
     if (!failed_.load()) {
-      notifications_.emit(member, args...);
+      notifications_.emit(member,
+                          args...);
     }
   }
 
   async_request_callback_with_context guard_callback(async_request_callback_with_context callback) {
-    return notifications_.guard([this, callback = std::move(callback)](request_result result, request_completion_context context) {
+    return notifications_.guard([this, callback = std::move(callback)](request_result result,
+                                                                       request_completion_context context) {
       if (!failed_.load()) {
-        callback(std::move(result), context);
+        callback(std::move(result),
+                 context);
       }
     });
   }
@@ -250,12 +299,14 @@ private:
       notification_scope_.stop();
       bind_retry_task_.cancel();
       socket_path_health_check_task_.cancel();
-      asio::post(io_ctx_, operations_->track([this] {
-        close_acceptor();
-        close_all_peers();
-      }));
+      asio::post(io_ctx_,
+                 operations_->track([this] {
+                   close_acceptor();
+                   close_all_peers();
+                 }));
       enqueue_to_dispatcher([this, error] {
-        notifications_.emit(&handlers::transport_failed, error);
+        notifications_.emit(&handlers::transport_failed,
+                            error);
       });
     } catch (...) {
       // Shutdown cannot safely continue if its own cleanup cannot be scheduled.
@@ -273,7 +324,9 @@ private:
       return submission_result::permanent_failure;
     }
 
-    if (!protocol::fits_outgoing_payload(data.size(), options_.common_parameters.max_message_size, body_prefix_size) ||
+    if (!protocol::fits_outgoing_payload(data.size(),
+                                         options_.common_parameters.max_message_size,
+                                         body_prefix_size) ||
         !send_submissions_.fits(data.size())) {
       return submission_result::permanent_failure;
     }
@@ -292,7 +345,8 @@ private:
       return submission_result::session_mismatch;
     }
     return send_submissions_.post(
-        io_ctx_, data,
+        io_ctx_,
+        data,
         [&] {
           return [this, id, target, session = peer->get_session_id(), function = std::move(function)](const auto& data) mutable {
             auto peer = target.lock();
@@ -301,7 +355,10 @@ private:
               peer.reset();
             }
             if (!failed_.load()) {
-              function(*this, peer, data, session);
+              function(*this,
+                       peer,
+                       data,
+                       session);
             }
           };
         },
@@ -350,9 +407,11 @@ private:
                  }
 
                  auto resolved_socket_file_path = runtime::make_socket_file_path_key(socket_file_path_);
-                 error_code = runtime_->remove_socket_file_path(socket_file_path_, resolved_socket_file_path);
+                 error_code = runtime_->remove_socket_file_path(socket_file_path_,
+                                                                resolved_socket_file_path);
                  if (error_code) {
-                   handle_bind_failed(error_code, notification_token);
+                   handle_bind_failed(error_code,
+                                      notification_token);
                    return;
                  }
 
@@ -374,9 +433,11 @@ private:
                    return;
                  }
 
-                 error_code = runtime_->set_socket_file_path_owner(resolved_socket_file_path, this);
+                 error_code = runtime_->set_socket_file_path_owner(resolved_socket_file_path,
+                                                                   this);
                  if (error_code) {
-                   handle_bind_failed(error_code, notification_token);
+                   handle_bind_failed(error_code,
+                                      notification_token);
                    return;
                  }
                  bound_socket_file_path_ = std::move(resolved_socket_file_path);
@@ -410,7 +471,8 @@ private:
     notification_scope_.enqueue(
         notification_token,
         [this, error_code] {
-          notify(&handlers::bind_failed, error_code);
+          notify(&handlers::bind_failed,
+                 error_code);
           schedule_bind_retry();
         });
   }
@@ -422,8 +484,12 @@ private:
       return;
     }
 
-    acceptor_->async_accept(operations_->track([this, notification_token, generation = acceptor_generation_](auto&& error_code, auto socket) {
-      handle_accept(error_code, std::move(socket), notification_token, generation);
+    acceptor_->async_accept(operations_->track([this, notification_token, generation = acceptor_generation_](auto&& error_code,
+                                                                                                             auto socket) {
+      handle_accept(error_code,
+                    std::move(socket),
+                    notification_token,
+                    generation);
     }));
   }
 
@@ -450,7 +516,8 @@ private:
       return;
     }
 
-    handle_accepted_socket(std::move(socket), notification_token);
+    handle_accepted_socket(std::move(socket),
+                           notification_token);
   }
 
   // This method is executed in the shared I/O runtime thread.
@@ -467,7 +534,8 @@ private:
           std::ranges::any_of(peers_, [](const auto& entry) {
             return entry.second->is_health_check_peer();
           })) {
-        pending_accept_.emplace(std::move(socket), notification_token);
+        pending_accept_.emplace(std::move(socket),
+                                notification_token);
         return;
       }
       asio::error_code close_error;
@@ -484,19 +552,25 @@ private:
         .options = options_,
         .total_pending_receive_count = pending_receive_count_,
         .operations = operations_,
-        .make_handlers = [&](auto weak_p, auto session) {
+        .make_handlers = [&](auto weak_p,
+                             auto session) {
           return impl::peer::handlers{
               .ready = [this, weak_p, id, credentials, notification_token, session] {
                 notification_scope_.enqueue(
                     notification_token,
                     [this, weak_p, id, credentials, session] {
-                      if (verify_peer_or_reject(verify_peer_, credentials)) {
+                      if (verify_peer_or_reject(verify_peer_,
+                                                credentials)) {
                         {
                           std::lock_guard lock(exposed_peers_mutex_);
-                          exposed_peers_.emplace(id, weak_p);
+                          exposed_peers_.emplace(id,
+                                                 weak_p);
                         }
                         announced_sessions_.insert(session);
-                        notify(&handlers::session_started, session_context{session, id}, credentials);
+                        notify(&handlers::session_started,
+                               session_context{session,
+                                               id},
+                               credentials);
                       } else {
                         asio::post(io_ctx_,
                                    operations_->track([this, id] {
@@ -508,37 +582,47 @@ private:
               .received = [this, id](const auto& delivery) {
                 enqueue_to_dispatcher([this, id, delivery] {
                   if (has_exposed_peer(id)) {
-                    notify(&handlers::received, id,
+                    notify(&handlers::received,
+                           id,
                            delivery.data);
                   }
                 });
               },
-              .request_received = [this, id, weak_p](auto request_id, const auto& delivery) {
+              .request_received = [this, id, weak_p](auto request_id,
+                                                     const auto& delivery) {
                 enqueue_to_dispatcher([this, id, request_id, weak_p, delivery] {
                   if (has_exposed_peer(id)) {
-                    notify(&handlers::request_received, server_request(id, request_id, weak_p),
+                    notify(&handlers::request_received,
+                           server_request(id,
+                                          request_id,
+                                          weak_p),
                            delivery.data);
                   }
                 });
               },
-              .response_received = [this, id, weak_p](auto request_id, auto&& buffer) {
+              .response_received = [this, id, weak_p](auto request_id,
+                                                      auto&& buffer) {
                 auto p = weak_p.lock();
                 if (p) {
                   if (auto it = peers_.find(id);
                       it != peers_.end() && it->second.get() == p) {
-                    request_manager_.complete_response(id, request_id, buffer, [&] {
-                      return p->reserve_receive_slot();
-                    });
+                    request_manager_.complete_response(id,
+                                                       request_id,
+                                                       buffer, [&] {
+                                                         return p->reserve_receive_slot();
+                                                       });
                   }
                 }
               },
               .transport_closed = [this, id](const auto& error_code) {
-                request_manager_.complete_peer(id, error_code);
+                request_manager_.complete_peer(id,
+                                               error_code);
               },
               .error_occurred = [this, id](auto&& error_code) {
                 enqueue_to_dispatcher([this, id, error_code] {
                   if (has_exposed_peer(id)) {
-                    notify(&handlers::peer_error_occurred, id,
+                    notify(&handlers::peer_error_occurred,
+                           id,
                            error_code);
                   }
                 });
@@ -553,12 +637,15 @@ private:
                 // Remote disconnects and peer I/O errors bypass close_peer(), so they
                 // need this notification path. For local closes, enqueue_session_ended()
                 // suppresses duplicates from the async_close completion callback.
-                enqueue_session_ended(id, session, error_code);
+                enqueue_session_ended(id,
+                                      session,
+                                      error_code);
               },
           };
         },
     });
-    peers_.emplace(id, p);
+    peers_.emplace(id,
+                   p);
 
     accept(notification_token);
   }
@@ -569,7 +656,8 @@ private:
     if (pending_accept_ && !at_peer_capacity()) {
       auto pending = std::move(*pending_accept_);
       pending_accept_.reset();
-      handle_accepted_socket(std::move(pending.socket), pending.notification_token);
+      handle_accepted_socket(std::move(pending.socket),
+                             pending.notification_token);
     }
   }
 
@@ -607,7 +695,9 @@ private:
     }
 
     schedule_after(
-        *this, bind_retry_task_, options_.server_parameters.bind_retry_interval,
+        *this,
+        bind_retry_task_,
+        options_.server_parameters.bind_retry_interval,
         [this] {
           if (!notification_scope_.running()) {
             return;
@@ -624,7 +714,8 @@ private:
     }
 
     socket_path_health_check();
-    schedule_after(*this, socket_path_health_check_task_,
+    schedule_after(*this,
+                   socket_path_health_check_task_,
                    options_.server_parameters.socket_path_health_check_interval,
                    [this] {
                      run_socket_path_health_check();
@@ -653,25 +744,29 @@ private:
                  auto endpoint = asio_helper::make_endpoint(socket_file_path_,
                                                             endpoint_error_code);
                  if (endpoint_error_code) {
-                   handle_socket_path_health_check_failed(notification_token, timeout);
+                   handle_socket_path_health_check_failed(notification_token,
+                                                          timeout);
                    return;
                  }
 
                  not_null_shared_ptr_t<asio::local::stream_protocol::socket> socket(std::make_shared<asio::local::stream_protocol::socket>(io_ctx_));
 
-                 asio_helper::expires_after(*timeout, options_.server_parameters.socket_path_health_check_timeout);
+                 asio_helper::expires_after(*timeout,
+                                            options_.server_parameters.socket_path_health_check_timeout);
                  timeout->async_wait(operations_->track([this, socket, timeout, notification_token](const auto& error_code) {
                    // Cancellation must also close a probe whose connect is still pending.
                    asio::error_code close_error_code;
                    socket->close(close_error_code);
                    if (!error_code) {
-                     handle_socket_path_health_check_failed(notification_token, timeout);
+                     handle_socket_path_health_check_failed(notification_token,
+                                                            timeout);
                    }
                  }));
 
                  socket->async_connect(endpoint,
                                        operations_->track([this, socket, timeout, notification_token](auto&& error_code) mutable {
-                                         if (!is_current_socket_path_health_check(notification_token, timeout)) {
+                                         if (!is_current_socket_path_health_check(notification_token,
+                                                                                  timeout)) {
                                            timeout->cancel();
 
                                            asio::error_code close_error_code;
@@ -681,15 +776,18 @@ private:
 
                                          if (error_code) {
                                            timeout->cancel();
-                                           handle_socket_path_health_check_failed(notification_token, timeout);
+                                           handle_socket_path_health_check_failed(notification_token,
+                                                                                  timeout);
                                            return;
                                          }
 
                                          const auto on_failure = [this, timeout, notification_token](const auto&) {
                                            if (notification_scope_.is_current(notification_token)) {
-                                             asio::post(io_ctx_, operations_->track([this, timeout, notification_token] {
-                                               handle_socket_path_health_check_failed(notification_token, timeout);
-                                             }));
+                                             asio::post(io_ctx_,
+                                                        operations_->track([this, timeout, notification_token] {
+                                                          handle_socket_path_health_check_failed(notification_token,
+                                                                                                 timeout);
+                                                        }));
                                            }
                                          };
                                          auto p = impl::peer::make({
@@ -698,10 +796,12 @@ private:
                                              .options = options_,
                                              .total_pending_receive_count = pending_receive_count_,
                                              .operations = operations_,
-                                             .make_handlers = [&](auto, auto) {
+                                             .make_handlers = [&](auto,
+                                                                  auto) {
                                                return impl::peer::handlers{
                                                    .health_check_response_received = [this, timeout, notification_token] {
-                                                     if (is_current_socket_path_health_check(notification_token, timeout)) {
+                                                     if (is_current_socket_path_health_check(notification_token,
+                                                                                             timeout)) {
                                                        close_socket_path_health_check_peer();
                                                      }
                                                    },
@@ -728,7 +828,8 @@ private:
   // This method is executed in the shared I/O runtime thread.
   void handle_socket_path_health_check_failed(notification_scope::token notification_token,
                                               const std::shared_ptr<asio::steady_timer>& timeout) {
-    if (!is_current_socket_path_health_check(notification_token, timeout)) {
+    if (!is_current_socket_path_health_check(notification_token,
+                                             timeout)) {
       return;
     }
 
@@ -761,7 +862,9 @@ private:
       // socket is closed before session_ended is delivered.
       auto session = it->second->get_session_id();
       it->second->async_close([this, id, session](const auto& error) {
-        enqueue_session_ended(id, session, error);
+        enqueue_session_ended(id,
+                              session,
+                              error);
       },
                               session_reason);
       peers_.erase(it);
@@ -777,7 +880,10 @@ private:
       }
       // Already queued deliveries for this peer have run or been suppressed.
       if (announced_sessions_.erase(session)) {
-        notify(&handlers::session_ended, session_context{session, id}, error);
+        notify(&handlers::session_ended,
+               session_context{session,
+                               id},
+               error);
       }
     });
   }
@@ -801,7 +907,9 @@ private:
 
     for (auto& [id, p] : peers_) {
       p->async_close([this, id, session = p->get_session_id()](const auto& error) {
-        enqueue_session_ended(id, session, error);
+        enqueue_session_ended(id,
+                              session,
+                              error);
       },
                      asio::error::operation_aborted);
     }
@@ -816,17 +924,22 @@ private:
                     const std::vector<uint8_t>& data,
                     asio::steady_timer::time_point deadline,
                     async_request_callback_with_context callback) {
-    auto id = request_manager_.add_with_context(peer_id_value, deadline, std::move(callback), [this, peer_id_value, weak_peer = make_weak(peer)](auto id) {
-      if (auto peer = weak_peer.lock(); peer && peer->request_waits_to_write(id)) {
-        peer->handle_error(asio::error::timed_out);
-      } else {
-        close_peer(peer_id_value, asio::error::timed_out);
-      }
-    },
+    auto id = request_manager_.add_with_context(peer_id_value,
+                                                deadline,
+                                                std::move(callback), [this, peer_id_value, weak_peer = make_weak(peer)](auto id) {
+                                                  if (auto peer = weak_peer.lock(); peer && peer->request_waits_to_write(id)) {
+                                                    peer->handle_error(asio::error::timed_out);
+                                                  } else {
+                                                    close_peer(peer_id_value,
+                                                               asio::error::timed_out);
+                                                  }
+                                                },
                                                 peer->get_session_id());
 
     if (id) {
-      peer->send_request(*id, data, deadline);
+      peer->send_request(*id,
+                         data,
+                         deadline);
     } else {
       peer->handle_error(asio::error::no_buffer_space);
     }
@@ -846,9 +959,13 @@ private:
   // Serializes submissions through I/O queue insertion.
   std::mutex submission_mutex_;
   send_submission_queue send_submissions_{options_.common_parameters.max_pending_send_count,
-                                          options_.common_parameters.max_pending_send_bytes, operations_};
+                                          options_.common_parameters.max_pending_send_bytes,
+                                          operations_};
   const not_null_shared_ptr_t<std::atomic_size_t> pending_receive_count_{std::make_shared<std::atomic_size_t>(0)};
-  request_manager request_manager_{io_ctx_, *this, options_.common_parameters.max_pending_request_count, operations_};
+  request_manager request_manager_{io_ctx_,
+                                   *this,
+                                   options_.common_parameters.max_pending_request_count,
+                                   operations_};
   std::unique_ptr<asio::local::stream_protocol::acceptor> acceptor_;
   uint64_t acceptor_generation_{0};
   struct pending_accept final {
@@ -926,7 +1043,12 @@ public:
     if (!runtime) {
       return std::unexpected(make_error::runtime_shutting_down);
     }
-    auto result = std::unique_ptr<server>(new server(std::move(runtime), dispatcher, parameters.socket_file_path, parameters.options, std::move(parameters.handlers), std::move(parameters.verify_peer)));
+    auto result = std::unique_ptr<server>(new server(std::move(runtime),
+                                                     dispatcher,
+                                                     parameters.socket_file_path,
+                                                     parameters.options,
+                                                     std::move(parameters.handlers),
+                                                     std::move(parameters.verify_peer)));
     if (!result->state_.attached()) {
       return std::unexpected(make_error::dispatcher_unavailable);
     }
@@ -938,7 +1060,8 @@ public:
 
   bool enqueue_to_dispatcher(std::function<void()> function,
                              dispatcher::time_point when = dispatcher::dispatcher::when_immediately()) const {
-    return state_.enqueue_to_dispatcher(std::move(function), when);
+    return state_.enqueue_to_dispatcher(std::move(function),
+                                        when);
   }
 
   [[nodiscard]] bool dispatcher_thread() const { return state_.dispatcher_thread(); }
@@ -952,8 +1075,13 @@ private:
          const server_options& options,
          handlers callbacks,
          std::function<bool(const peer_credentials&)> verify_peer)
-      : state_(impl::validated_arguments{}, std::move(runtime), std::move(weak_dispatcher), socket_file_path,
-               options, std::move(verify_peer), std::move(callbacks)) {}
+      : state_(impl::validated_arguments{},
+               std::move(runtime),
+               std::move(weak_dispatcher),
+               socket_file_path,
+               options,
+               std::move(verify_peer),
+               std::move(callbacks)) {}
 
 public:
   // Suppresses local notifications and pending request completions. Returns
@@ -971,14 +1099,16 @@ public:
   [[nodiscard]] submission_result async_send(peer_id id,
                                              const std::vector<uint8_t>& data, std::optional<session_id> expected_session = std::nullopt) const {
     return state_.async_send(id,
-                             data, expected_session);
+                             data,
+                             expected_session);
   }
 
   // Only the connection that delivered this request can receive the reply.
   // A request from another server or an ended connection fails permanently.
   [[nodiscard]] submission_result async_respond(const request& request,
                                                 const std::vector<uint8_t>& data) const {
-    return state_.async_respond(request, data);
+    return state_.async_respond(request,
+                                data);
   }
 
   // An empty completion handler returns permanent_failure. Rejected
@@ -992,7 +1122,8 @@ public:
                                                 std::optional<session_id> expected_session = std::nullopt) const {
     return state_.async_request(id,
                                 data,
-                                std::move(callback), expected_session);
+                                std::move(callback),
+                                expected_session);
   }
 
   [[nodiscard]] submission_result async_request(peer_id id,
@@ -1003,7 +1134,8 @@ public:
     return state_.async_request(id,
                                 data,
                                 timeout,
-                                std::move(callback), expected_session);
+                                std::move(callback),
+                                expected_session);
   }
 
   // Session information is provided for failures caused by a connection ending.
@@ -1013,7 +1145,8 @@ public:
                                                              std::optional<session_id> expected_session = std::nullopt) const {
     return state_.async_request_with_context(id,
                                              data,
-                                             std::move(callback), expected_session);
+                                             std::move(callback),
+                                             expected_session);
   }
 
   [[nodiscard]] submission_result async_request_with_context(peer_id id,
@@ -1024,13 +1157,15 @@ public:
     return state_.async_request_with_context(id,
                                              data,
                                              timeout,
-                                             std::move(callback), expected_session);
+                                             std::move(callback),
+                                             expected_session);
   }
 
   // Pass the session from session_started to close only that connection.
   // Check on the I/O thread immediately before closing; stale sessions are ignored.
   void async_close_peer(peer_id id, session_id expected_session) const {
-    state_.async_close_peer(id, expected_session);
+    state_.async_close_peer(id,
+                            expected_session);
   }
 };
 

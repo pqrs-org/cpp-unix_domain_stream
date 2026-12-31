@@ -36,7 +36,8 @@ private:
   public:
     receive_reservation(const not_null_shared_ptr_t<std::atomic_size_t>& peer_count,
                         const not_null_shared_ptr_t<std::atomic_size_t>& total_count)
-        : peer_count_(peer_count), total_count_(total_count) {
+        : peer_count_(peer_count),
+          total_count_(total_count) {
       ++*peer_count_;
       ++*total_count_;
     }
@@ -62,9 +63,13 @@ public:
   struct handlers final {
     std::function<void()> ready{};
     std::function<void(const received_payload&)> received{};
-    std::function<void(uint64_t, const received_payload&)> request_received{};
+    std::function<void(uint64_t,
+                       const received_payload&)>
+        request_received{};
     // These internal callbacks run on the socket executor to settle I/O deadlines.
-    std::function<void(uint64_t, std::span<const uint8_t>)> response_received{};
+    std::function<void(uint64_t,
+                       std::span<const uint8_t>)>
+        response_received{};
     std::function<void()> health_check_response_received{};
     std::function<void(const asio::error_code&)> transport_closed{};
     std::function<void(const asio::error_code&)> error_occurred{};
@@ -79,7 +84,9 @@ public:
     not_null_shared_ptr_t<async_operations> operations{std::make_shared<async_operations>()};
     // Called synchronously before I/O starts; the builder is not retained.
     // The weak reference and session identify this peer in its handlers.
-    std::function<handlers(std::weak_ptr<peer>, session_id)> make_handlers{};
+    std::function<handlers(std::weak_ptr<peer>,
+                           session_id)>
+        make_handlers{};
   };
 
   // Own the peer and install its handlers before publishing work to the socket
@@ -87,12 +94,17 @@ public:
   // an owning variable that is assigned from the result.
   [[nodiscard]] static not_null_shared_ptr_t<peer> make(make_parameters parameters) {
     not_null_shared_ptr_t<peer> result(std::make_shared<peer>(
-        construction_token{}, parameters.dispatcher, std::move(parameters.socket),
-        parameters.options, parameters.total_pending_receive_count, parameters.operations));
+        construction_token{},
+        parameters.dispatcher,
+        std::move(parameters.socket),
+        parameters.options,
+        parameters.total_pending_receive_count,
+        parameters.operations));
     try {
       if (parameters.make_handlers) {
         result->callbacks_ = std::make_shared<const handlers>(
-            parameters.make_handlers(make_weak(result), result->get_session_id()));
+            parameters.make_handlers(make_weak(result),
+                                     result->get_session_id()));
       }
       result->start();
     } catch (...) {
@@ -140,7 +152,8 @@ public:
       return {};
     }
 
-    return std::make_shared<receive_reservation>(pending_receive_count_, total_pending_receive_count_);
+    return std::make_shared<receive_reservation>(pending_receive_count_,
+                                                 total_pending_receive_count_);
   }
 
   struct session_state final {
@@ -176,7 +189,8 @@ public:
     }
 
     enqueue_to_dispatcher([this, error_code] {
-      notify(&handlers::error_occurred, error_code);
+      notify(&handlers::error_occurred,
+             error_code);
     });
 
     close(error_code);
@@ -231,9 +245,13 @@ public:
                     const std::vector<uint8_t>& data,
                     asio::steady_timer::time_point deadline) {
     push_frame([&] {
-      return protocol::make_request_frame(request_id, data);
+      return protocol::make_request_frame(request_id,
+                                          data);
     },
-               data.size(), protocol::request_body_prefix_size, deadline, request_id);
+               data.size(),
+               protocol::request_body_prefix_size,
+               deadline,
+               request_id);
   }
 
   // Called on the socket executor.
@@ -246,9 +264,11 @@ public:
   void send_response(uint64_t request_id,
                      const std::vector<uint8_t>& data) {
     push_frame([&] {
-      return protocol::make_response_frame(request_id, data);
+      return protocol::make_response_frame(request_id,
+                                           data);
     },
-               data.size(), protocol::request_body_prefix_size);
+               data.size(),
+               protocol::request_body_prefix_size);
   }
 
   void async_send_health_check() {
@@ -299,7 +319,8 @@ private:
 
   // Called on the socket executor.
   void start_heartbeat_timer() {
-    asio_helper::expires_after(heartbeat_timer_, normalize_scheduling_interval(options_.common_parameters.heartbeat_interval));
+    asio_helper::expires_after(heartbeat_timer_,
+                               normalize_scheduling_interval(options_.common_parameters.heartbeat_interval));
 
     heartbeat_timer_.async_wait(operations_->track([self = shared_from_this()](const auto& error_code) {
       if (!error_code &&
@@ -439,7 +460,8 @@ private:
                            }
                            self->ensure_ready();
                            self->enqueue_to_dispatcher([p = self.get(), delivery = std::move(*delivery)] {
-                             p->notify(&handlers::received, delivery);
+                             p->notify(&handlers::received,
+                                       delivery);
                            });
                            break;
                          }
@@ -452,7 +474,8 @@ private:
                              return;
                            }
 
-                           auto request_id = protocol::decode_uint64(self->read_body_, protocol::type_size);
+                           auto request_id = protocol::decode_uint64(self->read_body_,
+                                                                     protocol::type_size);
                            if (type == protocol::message_type::request) {
                              auto delivery = self->reserve_received_payload(protocol::request_body_prefix_size);
                              if (!delivery) {
@@ -460,12 +483,16 @@ private:
                              }
                              self->ensure_ready();
                              self->enqueue_to_dispatcher([p = self.get(), request_id, delivery = std::move(*delivery)] {
-                               p->notify(&handlers::request_received, request_id, delivery);
+                               p->notify(&handlers::request_received,
+                                         request_id,
+                                         delivery);
                              });
                            } else {
                              self->ensure_ready();
                              auto data = std::span<const uint8_t>(self->read_body_).subspan(protocol::request_body_prefix_size);
-                             self->notify(&handlers::response_received, request_id, data);
+                             self->notify(&handlers::response_received,
+                                          request_id,
+                                          data);
                            }
                            break;
                          }
@@ -501,7 +528,8 @@ private:
     }
 
     return received_payload{
-        .data = std::make_shared<const std::vector<uint8_t>>(std::begin(read_body_) + offset, std::end(read_body_)),
+        .data = std::make_shared<const std::vector<uint8_t>>(std::begin(read_body_) + offset,
+                                                             std::end(read_body_)),
         .reservation = std::move(reservation),
     };
   }
@@ -524,13 +552,17 @@ private:
       return;
     }
 
-    if (!protocol::fits_outgoing_payload(payload_size, options_.common_parameters.max_message_size, body_prefix_size) ||
+    if (!protocol::fits_outgoing_payload(payload_size,
+                                         options_.common_parameters.max_message_size,
+                                         body_prefix_size) ||
         write_queue_.size() + writing_frame_.has_value() >= options_.common_parameters.max_send_queue_size) {
       handle_error(asio::error::no_buffer_space);
       return;
     }
 
-    write_queue_.push_back({.bytes = make_frame(), .deadline = deadline, .request_id = request_id});
+    write_queue_.push_back({.bytes = make_frame(),
+                            .deadline = deadline,
+                            .request_id = request_id});
     write();
   }
 
@@ -586,9 +618,11 @@ private:
     close_socket();
 
     if (socket_was_open) {
-      notify(&handlers::transport_closed, request_error);
+      notify(&handlers::transport_closed,
+             request_error);
       enqueue_to_dispatcher([this, request_error] {
-        notify(&handlers::closed, request_error);
+        notify(&handlers::closed,
+               request_error);
       });
     }
   }
@@ -625,11 +659,15 @@ private:
   std::optional<asio::error_code> close_reason_;
   bool ready_{false};
   bool close_after_write_{false};
-  operation_deadline ready_deadline_{socket_.get_executor(), operations_};
+  operation_deadline ready_deadline_{socket_.get_executor(),
+                                     operations_};
   asio::steady_timer heartbeat_timer_{socket_.get_executor()};
-  operation_deadline heartbeat_deadline_{socket_.get_executor(), operations_};
-  operation_deadline read_deadline_{socket_.get_executor(), operations_};
-  operation_deadline write_deadline_{socket_.get_executor(), operations_};
+  operation_deadline heartbeat_deadline_{socket_.get_executor(),
+                                         operations_};
+  operation_deadline read_deadline_{socket_.get_executor(),
+                                    operations_};
+  operation_deadline write_deadline_{socket_.get_executor(),
+                                     operations_};
   std::array<uint8_t, protocol::header_size> read_header_;
   std::vector<uint8_t> read_body_;
   bool reading_body_{false};

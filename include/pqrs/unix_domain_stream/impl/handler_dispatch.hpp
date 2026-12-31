@@ -19,7 +19,8 @@ template <typename Handlers>
 class handler_dispatch final {
   struct state final {
     state(Handlers callbacks, std::function<void(std::exception_ptr)> on_exception)
-        : callbacks(std::move(callbacks)), on_exception(std::move(on_exception)) {}
+        : callbacks(std::move(callbacks)),
+          on_exception(std::move(on_exception)) {}
     const Handlers callbacks;
     const std::function<void(std::exception_ptr)> on_exception;
     std::atomic_bool closed{false};
@@ -27,7 +28,8 @@ class handler_dispatch final {
 
 public:
   explicit handler_dispatch(Handlers callbacks, std::function<void(std::exception_ptr)> on_exception)
-      : state_(std::make_shared<state>(std::move(callbacks), std::move(on_exception))) {}
+      : state_(std::make_shared<state>(std::move(callbacks),
+                                       std::move(on_exception))) {}
 
   template <typename Handler, typename... Args>
   void emit(Handler Handlers::* member, const Args&... args) const {

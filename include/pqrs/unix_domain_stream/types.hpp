@@ -84,7 +84,8 @@ struct request_completion_context final {
 
 // Success carries an immutable, non-null payload; an empty vector is valid.
 using request_result = std::expected<not_null_shared_ptr_t<const std::vector<uint8_t>>, std::error_code>;
-using async_request_callback_with_context = std::function<void(request_result, request_completion_context)>;
+using async_request_callback_with_context = std::function<void(request_result,
+                                                               request_completion_context)>;
 using async_request_callback = std::function<void(request_result)>;
 
 namespace impl {
@@ -97,7 +98,8 @@ inline async_request_callback_with_context with_context(async_request_callback c
   if (!callback) {
     return {};
   }
-  return [callback = std::move(callback)](request_result result, request_completion_context) {
+  return [callback = std::move(callback)](request_result result,
+                                          request_completion_context) {
     callback(std::move(result));
   };
 }

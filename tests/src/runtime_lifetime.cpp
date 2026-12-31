@@ -33,7 +33,8 @@ std::unique_ptr<client> connection;
 std::atomic_bool bound{false}, ready{false}, request_received{false};
 class task final : public pqrs::dispatcher::dispatcher_client {
 public:
-  explicit task() : dispatcher_client(dispatcher) {}
+  explicit task()
+      : dispatcher_client(dispatcher) {}
   ~task() override { detach_from_dispatcher(); }
 };
 std::unique_ptr<task> teardown_task;
@@ -48,8 +49,10 @@ struct final_cleanup final {
       std::abort();
     }
     if (create_during_exit) {
-      auto client_result = client::make({.dispatcher = dispatcher, .socket_file_path = late_socket_path});
-      auto server_result = server::make({.dispatcher = dispatcher, .socket_file_path = late_socket_path});
+      auto client_result = client::make({.dispatcher = dispatcher,
+                                         .socket_file_path = late_socket_path});
+      auto server_result = server::make({.dispatcher = dispatcher,
+                                         .socket_file_path = late_socket_path});
       if (client_result || client_result.error() != make_error::runtime_shutting_down ||
           server_result || server_result.error() != make_error::runtime_shutting_down) {
         std::abort();
@@ -91,12 +94,15 @@ int main(int argc, char** argv) {
   dispatcher = std::make_shared<pqrs::dispatcher::dispatcher>(clock_source);
   const std::string_view mode = argv[1];
   if (mode != "client") {
-    auto result = server::make({.dispatcher = dispatcher, .socket_file_path = argv[2], .handlers = {.bound = [] {
-                                                                                                      bound = true;
-                                                                                                    },
-                                                                                                    .request_received = [](auto, auto) {
-                                                                                                      request_received = true;
-                                                                                                    }}});
+    auto result = server::make({.dispatcher = dispatcher,
+                                .socket_file_path = argv[2],
+                                .handlers = {.bound = [] {
+                                               bound = true;
+                                             },
+                                             .request_received = [](auto,
+                                                                    auto) {
+                                               request_received = true;
+                                             }}});
     if (!result) {
       return 3;
     }
@@ -106,9 +112,12 @@ int main(int argc, char** argv) {
     });
   }
   if (mode != "server") {
-    auto result = client::make({.dispatcher = dispatcher, .socket_file_path = argv[2], .handlers = {.session_started = [](const auto&, const auto&) {
-                                                                                         ready = true;
-                                                                                       }}});
+    auto result = client::make({.dispatcher = dispatcher,
+                                .socket_file_path = argv[2],
+                                .handlers = {.session_started = [](const auto&,
+                                                                   const auto&) {
+                                  ready = true;
+                                }}});
     if (!result) {
       return 4;
     }
@@ -117,7 +126,8 @@ int main(int argc, char** argv) {
       wait_for([] {
         return ready.load();
       });
-      if (connection->async_request({42}, 1h, [](auto) {}) != submission_result::accepted) {
+      if (connection->async_request({42},
+                                    1h, [](auto) {}) != submission_result::accepted) {
         return 5;
       }
       wait_for([] {

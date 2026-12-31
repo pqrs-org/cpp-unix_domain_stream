@@ -65,7 +65,9 @@ public:
 private:
   template <typename Callback>
   static void invoke(const std::shared_ptr<state>& current, Callback&& callback) {
-    if (!current || current->closed.load()) { return; }
+    if (!current || current->closed.load()) {
+      return;
+    }
     try {
       std::forward<Callback>(callback)();
     } catch (...) {

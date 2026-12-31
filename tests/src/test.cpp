@@ -625,7 +625,9 @@ int main(int, char** argv) {
                 }
                 expect(!released.load());
                 delivered.set_value();
-                if (throws) { throw std::runtime_error("destroyed owner handler failure"); }
+                if (throws) {
+                  throw std::runtime_error("destroyed owner handler failure");
+                }
               };
           listener = make_transport<server>({
               .dispatcher = dispatcher,
@@ -1609,7 +1611,9 @@ int main(int, char** argv) {
                                            owner.reset();
                                            expect(weak.expired());
                                            expect(!handlers_released);
-                                           if (throws) { throw std::runtime_error("test peer handler failure"); }
+                                           if (throws) {
+                                             throw std::runtime_error("test peer handler failure");
+                                           }
                                          },
                                      };
                                    },
@@ -8791,7 +8795,9 @@ int main(int, char** argv) {
           expect(dispatcher->dispatcher_thread());
           try {
             std::rethrow_exception(error);
-          } catch (const std::runtime_error& exception) { expect(std::string(exception.what()) == "callback failed"); }
+          } catch (const std::runtime_error& exception) {
+            expect(std::string(exception.what()) == "callback failed");
+          }
           ++failures;
           throw std::runtime_error("failure reporter failed");
         };
@@ -9053,7 +9059,9 @@ int main(int, char** argv) {
           finished = true;
           break;
         }
-        if (result < 0) { break; }
+        if (result < 0) {
+          break;
+        }
         std::this_thread::sleep_for(std::chrono::milliseconds(10));
       }
       if (!finished) {

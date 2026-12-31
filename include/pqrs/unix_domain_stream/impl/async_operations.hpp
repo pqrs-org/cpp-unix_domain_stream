@@ -31,7 +31,9 @@ class async_operations final {
     }
     token(const token& other)
         : state_(other.state_) {
-      if (state_) { retain(); }
+      if (state_) {
+        retain();
+      }
     }
     token(token&&) noexcept = default;
     ~token() {
